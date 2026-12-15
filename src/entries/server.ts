@@ -7,21 +7,24 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLIENT_CAPABILITIES_META_KEY, McpServer, inputRequired, inputResponse, type ServerContext, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
+import { getAdapter } from "../adapters/table.ts";
 import { AGENT_IDS, type AgentId } from "../core/contracts/agents.ts";
 import {
-  HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
+  HOST_PID_ENV, HOST_SESSION_ENV, HOST_SESSION_META, INTERNAL_ERROR_LINE, NODE_MIN, OWNER_STOP_EXT, OWNERS_DIR_NAME, PROJECTS_DIR_NAME, RUN_SESSION_PREFIX, SERVER_KEY, TOOLS_TTL_MS,
   UPGRADE_STOP_DELAY_MS, DOCTOR_TOOL_NAME, JOURNAL_SKIPPED_LINE, ROOTS_TIMEOUT_MS, VSCODE_WORKSPACE_VAR, WORKSPACE_FOLDER_FLAG,
 } from "../core/contracts/constants.ts";
 import { CtxError } from "../core/contracts/errors.ts";
 import type { DbHandle, ProjectContext, ToolContext, ToolReply } from "../core/contracts/types.ts";
-import { appendEvent, ownCallRow } from "../core/journal/append.ts";
+import { ownCallRow } from "../core/journal/append.ts";
+import { journalWriter } from "../core/journal/writer.ts";
 import { installExitGuard } from "../core/lifecycle/exit.ts";
 import { resolveConfigDir } from "../core/project/config-dir.ts";
 import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
 import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
-import { cleanupProject, sweepDeadProjects } from "../core/store/cleanup.ts";
+import { retentionPlan, sweepDeadProjects } from "../core/store/cleanup.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
-import { buildAfterReply, settled } from "../core/store/deferred.ts";
+import { readHostSession } from "../core/store/host-session.ts";
+import { buildAfterReply, markRetention, settled } from "../core/store/deferred.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
 import { TOOLS, checkCall, type RegisteredTool } from "../core/tools/registry.ts";
@@ -90,16 +93,35 @@ function metaNumber(meta: Record<string, unknown> | undefined, key: string): num
 // D-CR2-SID-1: _meta.sessionId, else the host's own _meta session key (D-1411-ZCODE-SID-1: zcode session_id), else the
 // session id the host put in the server env (the id its hooks journal under, so scope:"session" finds hook-indexed rows),
 // else the process-local mcp:<serverId>.
-export function sessionIdOf(meta: Record<string, unknown> | undefined, agent: AgentId | undefined, env: NodeJS.ProcessEnv, serverId: string): string {
+// D-1531-CC-RESUME-SID-1: before the env value, the session the host process that spawned this server named in its latest
+// SessionStart (`fromHostPid`, read only when no _meta key names one): after `claude --continue` or /clear the env value is
+// a session the hooks never journal under.
+export function sessionIdOf(meta: Record<string, unknown> | undefined, agent: AgentId | undefined, env: NodeJS.ProcessEnv, serverId: string,
+  fromHostPid?: () => string | undefined): string {
   const fromMeta = metaString(meta, "sessionId");
   if (fromMeta !== undefined) return fromMeta;
   const metaKey = agent === undefined ? undefined : HOST_SESSION_META[agent];
   const fromHostMeta = metaKey === undefined ? undefined : metaString(meta, metaKey);
   if (fromHostMeta !== undefined) return fromHostMeta;
+  const fromRecord = fromHostPid?.();
+  if (fromRecord !== undefined) return fromRecord;
   const key = agent === undefined ? undefined : HOST_SESSION_ENV[agent];
   const fromHost = key === undefined ? undefined : env[key];
   if (typeof fromHost === "string" && fromHost !== "") return fromHost;
   return RUN_SESSION_PREFIX + serverId;
+}
+
+// D-1531-CC-RESUME-SID-1: the record of this server's parent process (the host), written by its SessionStart hook after this
+// process started. No project (the handler reports that itself) or no record: undefined, and the env value applies.
+function hostPidSession(agent: AgentId | undefined, projectOf: () => ProjectContext): string | undefined {
+  if (agent === undefined || HOST_PID_ENV[agent] === undefined) return undefined;
+  let projectDir: string;
+  try {
+    projectDir = projectOf().projectDir;
+  } catch {
+    return undefined;
+  }
+  return readHostSession(projectDir, process.ppid, performance.timeOrigin);
 }
 
 // D-C166-NATIVE-CWD-1: a plugin host starts this server in the plugin dir (Codex mcp.json "cwd": "."), so the spawn cwd
@@ -285,21 +307,28 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   const pending = new Map<string, Promise<DbHandle>>(); // dbPath -> open in progress or done
   const held: DbHandle[] = [];
   let cleaned = false; // D-M1-11: cleanup runs once per process, never on a timer
+  // D-WIN-EXIT-2: the own-call rows, off the main thread. Its thread boots now (about 15 ms on its own thread, 0.2 ms
+  // here), so the first call's row does not wait for it.
+  const writer = journalWriter();
+  if (!degraded) writer.start();
 
-  // §5 step 6b, D-M1-11, D-M1-T7-1: openDb, then cleanupProject (before our own owner file, else
+  // §5 step 6b, D-M1-11, D-M1-T7-1: openDb, then the retention plan (before our own owner file, else
   // its live-owner check always sees us), then writeOwnerPid, then sweepDeadProjects.
+  // D-1524-RETENTION-SET-1: the plan's deletes run after the reply, on the D-1457-AFTER-REPLY-1 worker.
   async function openOwn(project: ProjectContext): Promise<DbHandle> {
     const db = await openDb(project, { inCall: true }); // D-1457-AFTER-REPLY-1
     // D-M1-T3-5: the config dir comes from the process env, the same one resolveProject used.
     const configDir = resolveConfigDir(process.env);
     try {
-      if (!cleaned) cleanupProject(db, configDir);
+      const plan = cleaned ? undefined : retentionPlan(configDir, project.projectKey);
+      if (plan !== undefined) markRetention(db.path, plan);
       writeOwnerPid(configDir, project.projectKey, serverId);
     } catch (err) {
       closeDb(db);
       throw err;
     }
     held.push(db);
+    writer.open(db.path); // D-WIN-EXIT-2: the writer's connection opens while the first call runs
     if (!cleaned) {
       cleaned = true;
       sweepDeadProjects(configDir);
@@ -332,10 +361,11 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
   }
 
   // impl/00 §5.2 step 5, ADR-0009 §0: one journal row per own call (D-M1-10).
+  // D-WIN-EXIT-2: the row's COMMIT (one WAL fsync) runs on the writer thread, so stdin EOF never waits for it (GP9).
   async function journal(project: ProjectContext, ctx: ToolContext, name: string, reply: ToolReply): Promise<void> {
     const db = await ownDb(project);
     await settled(db.path); // D-1457-AFTER-REPLY-1: never the main thread in SQLite's busy wait on our own build
-    appendEvent(db, ownCallRow(project, ctx, name, reply));
+    await writer.append(db.path, ownCallRow(project, ctx, name, reply));
   }
 
   // §5 steps 5-7: stateless dispatch; ToolContext is built fresh from each request.
@@ -360,11 +390,17 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         return hostRoots.length === 0 ? undefined : hostRoots;
       };
       // §5 step 6a, 7a: resolved lazily, at most once per call, never cached across calls.
+      let cwd: string | undefined;
+      const cwdOf = (): string => (cwd ??= workspaceCwdOf(meta, process.cwd(), process.argv[1]));
+      // D-1529-PI-SERVER-CWD-1 (#1529): pi and omp declare pi:ctx.cwd; on the MCP route the dir the server works in is
+      // that ctx.cwd (the one source the hook path passes too). "" (the bundle dir) stays missing: NO_PROJECT.
+      const piSource = agent !== undefined && getAdapter(agent).projectSource === "pi:ctx.cwd";
+      const piCwdOf = (): string | undefined => (piSource && cwdOf() !== "" ? cwdOf() : undefined);
       let project: ProjectContext | undefined;
       const projectOf = (): ProjectContext => {
         // D-1458-ZED-CWD-1: a known MCP-only host (UNSUPPORTED_HOSTS, e.g. Zed) has no --agent; its project is the spawn folder.
         if (agent === undefined && unsupportedHostOf({ clientName: server.server.getClientVersion()?.name }) === undefined) throw new CtxError("NO_PROJECT", { kind: "--agent" });
-        const src = { env, argv: callArgv, cwd: workspaceCwdOf(meta, process.cwd(), process.argv[1]), piCwd: undefined };
+        const src = { env, argv: callArgv, cwd: cwdOf(), piCwd: piCwdOf() };
         project ??= agent === undefined ? resolveProjectFrom("spawn-cwd", "gemini", src) : resolveProject(agent, src);
         return project;
       };
@@ -373,10 +409,13 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
           return projectOf();
         },
         ...(agent === undefined ? {} : { agent }), // D-1410-DOCTOR-NO-PROJECT-1
+        get piCwd(): string | undefined {
+          return piCwdOf(); // D-1529-PI-SERVER-CWD-1: D7 compares the worktree against it (D-R38-PI-D7-1)
+        },
         get hostRoots(): readonly string[] | undefined {
           return hostRootsOf(); // D-1398-HOST-ROOTS-1, D-1436-CC-SCRATCHPAD-1
         },
-        sessionId: sessionIdOf(meta, agent, env, serverId),
+        sessionId: sessionIdOf(meta, agent, env, serverId, () => hostPidSession(agent, projectOf)),
         turn: metaNumber(meta, "turn") ?? 0,
         ...(agent === CC_AGENT && metaString(meta, CC_CALL_META) !== undefined ? { callId: metaString(meta, CC_CALL_META) } : {}),
         signal: req.mcpReq.signal,
@@ -420,8 +459,9 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
         if (resolved !== undefined) {
           try {
             await journal(resolved, ctx, tool.name, reply);
-            // D-1457-AFTER-REPLY-1: a pending state index is built after this reply, on a worker thread.
-            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: state index build: " + (err instanceof Error ? err.message : String(err))));
+            // D-1457-AFTER-REPLY-1, D-1524-RETENTION-SET-1: a pending state index and the first open's retention run
+            // after this reply, on a worker thread.
+            buildAfterReply(resolved.dbPath, (err) => console.error("context-mode: after-reply store step: " + (err instanceof Error ? err.message : String(err))));
           } catch (err) {
             // D-ORPHAN-WAL-1, ADR-0010 "doctor always answers": a doctor reply that cannot be journaled stays the
             // reply, with one line that says the row was skipped. Every other tool returns the failure.
