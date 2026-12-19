@@ -176,6 +176,9 @@ export const DEFERRED_STEP_TRIES = 3;
 export const HOOK_SPOOL_DIR = "pending"; // D-1401-SPOOL-1: <projectDir>/pending, one JSON file per waiting write
 // D-1401-SPOOL-1: a claimed spool file older than this has no live drainer (the host killed it); another hook takes it.
 export const SPOOL_CLAIM_STALE_MS = 30000;
+// D-SPOOL-LIVE-CLAIM-1: a claim whose hook is alive stays with it up to this age; older, the pid is reused or the process
+// is frozen, and another hook takes it (a hook run lasts seconds; its pieces land only on the progress row it wrote).
+export const SPOOL_CLAIM_ABANDONED_MS = 10 * 60 * 1000;
 // D-1401-SPOOL-1: the most time one hook spends writing spool files into the store; the rest waits for the next hook.
 // D-1536-HOOK-RUN-1: counted from the hook run's start, and one run always applies one piece.
 export const SPOOL_DRAIN_MS = 1000;
@@ -217,6 +220,9 @@ export const SCHEMA_VERSION = 11; // ADR-0002 decision 2: PRAGMA user_version; 2
 export const RETENTION_IDLE_DAYS = 30; // impl/02 A-S1: row-level, age since last access
 export const RETENTION_SIZE_CAP_BYTES = 524288000; // impl/02 A-S2 (Q7b): 500 MB per project
 export const PROJECT_DEAD_IDLE_DAYS = 14; // DECISIONS-r9 V22 (#1024): project-level sweep, dead owner
+// D-SWEEP-REOPEN-1: a project the sweep found dead is renamed <key> + this + <pid> first; it is deleted only when a
+// second check there still finds it dead and no other connection has it open, else it goes back under its key.
+export const PROJECT_SWEEP_ASIDE_INFIX = ".sweep-";
 export const PROJECTS_DIR_NAME = "projects"; // PRD §4: <DATA_ROOT>/projects/<projectKey>/
 export const DB_FILE_NAME = "context.db"; // PRD §4: one SQLite file per project
 export const OWNERS_DIR_NAME = "owners"; // impl/02 §7, DEVIATIONS D-M1-T6-1: <projectDir>/owners/<serverId>.pid
