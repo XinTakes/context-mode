@@ -191,6 +191,30 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     }
   });
 
+  // #1575: with an intent, output over OUTPUT_CAP came back as its last lines without the line the intent named. Two
+  // causes: (1) "find the NEEDLE line": no chunk holds every word ("find"), every score was 0, so the newest chunks
+  // won; (2) the chunk with the line is a full MAX_CHUNK_BYTES chunk, larger than the preview left after the head and
+  // the `more:` line (D-EXEC-PREVIEW-1), so even an intent "NEEDLE" skipped it. D-1575-INTENT-ANY-1: the chunks rank
+  // by any intent word when none holds them all, and the best match comes back whole. Without an intent, nothing changes.
+  test("[#1575] D-1575-INTENT-ANY-1: an intent over OUTPUT_CAP brings back the matching line, by any of its words and whole", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1575-"));
+    try {
+      const code = 'for (let i = 0; i < 500; i++) console.log("noise line " + i + ": nothing interesting here"); console.log("NEEDLE: the answer is 42"); for (let i = 0; i < 500; i++) console.log("more noise " + i)';
+      for (const intent of ["find the NEEDLE line", "NEEDLE"]) {
+        const out = await ctxExecute.handler({ language: "javascript", code, intent }, ctxFor(root));
+        assert.equal(out.isError, false, out.text);
+        assert.ok(out.text.startsWith("exit 0 · 27805 B\n"), out.text.slice(0, 40));
+        assert.ok(out.text.includes("NEEDLE: the answer is 42"), intent + ": the matching line is in the reply");
+        assert.ok(Buffer.byteLength(out.text, "utf8") <= C.EXEC_PREVIEW_BYTES + 512, intent + ": reply " + Buffer.byteLength(out.text, "utf8") + " B");
+        assert.ok(out.text.includes("ctx_search({queries:[" + JSON.stringify(intent) + "]"), "the reply names how to reach the rest");
+      }
+      const plain = await ctxExecute.handler({ language: "javascript", code }, ctxFor(root));
+      assert.ok(Buffer.byteLength(plain.text, "utf8") <= C.EXEC_PREVIEW_BYTES, "no intent: the preview stays within EXEC_PREVIEW_BYTES");
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   test("ctx_execute rejects an unknown field (UNKNOWN_FIELD)", async () => {
     const root = mkdtempSync(join(tmpdir(), "cm-ex2-"));
     try {
@@ -703,6 +727,36 @@ describe("PRD-v2 section 9: runProcess", () => {
     assert.equal(out.stdout.toString("utf8").trim(), "hi");
     assert.equal(out.exitCode, 0);
     assert.equal(out.killed, null);
+  });
+
+  // #1577: with no input the child's stdin was a pipe ended at once, a socket on Unix (libuv socketpair). rg with no
+  // path reads a readable stdin (a file, FIFO or socket) instead of ./, so `rg -l needle_xyz` in ctx_execute and
+  // ctx_batch searched an empty stdin: exit 1, 0 B, no error. D-1577-STDIN-NULL-1: no input -> the null device, as
+  // `< /dev/null` in a terminal; a read still ends at once. Given input is still written and read.
+  test("[#1577] D-1577-STDIN-NULL-1: with no input the child's stdin is the null device; given input still arrives", async () => {
+    const probe = 'const fs = require("node:fs"); const s = fs.fstatSync(0); console.log(JSON.stringify({ char: s.isCharacterDevice(), socket: s.isSocket(), fifo: s.isFIFO(), file: s.isFile(), read: fs.readFileSync(0, "utf8") }))';
+    const run = (stdin) => runProcess([process.execPath, "-e", probe], { cwd: process.cwd(), env: buildChildEnv(process.env), signal: new AbortController().signal, timeoutMs: 10000, ...(stdin === undefined ? {} : { stdin }) });
+    const none = await run();
+    assert.equal(none.exitCode, 0, none.stderr.toString());
+    const got = JSON.parse(none.stdout.toString());
+    assert.equal(got.read, "", "a read of stdin ends at once with nothing");
+    if (process.platform !== "win32") assert.deepEqual(got, { char: true, socket: false, fifo: false, file: false, read: "" }, "stdin is the null device, not a socket");
+    const given = await run("abc");
+    assert.equal(JSON.parse(given.stdout.toString()).read, "abc");
+    const rg = spawnSync("rg", ["--version"], { encoding: "utf8" });
+    if (rg.status !== 0) return; // the E2E half needs ripgrep on PATH
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1577-")));
+    try {
+      mkdirSync(join(root, "sub"));
+      writeFileSync(join(root, "sub", "a.py"), "needle_xyz = 1\n");
+      const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, ".p"), dbPath: join(root, ".p", "context.db"), worktree: root, containmentRoot: root, agent: "pi", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s1", turn: 1, signal: new AbortController().signal };
+      const ex = await ctxExecute.handler({ language: "shell", code: "rg -l needle_xyz" }, ctx);
+      assert.equal(ex.text.trim().split("\\").join("/"), "sub/a.py", "ctx_execute: rg with no path searches the working directory");
+      const b = await ctxBatch.handler({ commands: ["rg -l needle_xyz"], queries: ["needle"] }, ctx);
+      assert.ok(b.text.includes("sub/a.py"), "ctx_batch: " + b.text);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 
   test("runProcess shell:false never routes through a parent shell string", async () => {

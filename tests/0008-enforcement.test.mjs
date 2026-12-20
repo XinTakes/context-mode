@@ -617,7 +617,7 @@ describe("ADR-0008 read-deny hook text", { concurrency: CONC }, () => {
 
   test("D-DU-DENY-1: golden Read deny text", () => {
     assert.equal(READ_DENY_MESSAGE("/repo/big.log", 307200),
-      'context-mode: 307200 B file, over the one-read limit. Call ctx_execute({language:"shell",code:"head \\"$CTX_FILE\\"",file:"/repo/big.log"})');
+      'context-mode: 307200 B file, over the one-read limit. Call ctx_execute({language:"shell",code:"cat \\"$CTX_FILE\\"",file:"/repo/big.log"})');
   });
 
   test("D-DU-DENY-1: the template is src/prompt/hooks/read-deny.md, one line, path once", () => {
@@ -684,8 +684,46 @@ describe("ADR-0008 read-deny hook text", { concurrency: CONC }, () => {
       const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, "p"), dbPath: join(root, "p", "c.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s", turn: 1, signal: new AbortController().signal };
       const r = await ctxExecute.handler(call, ctx);
       assert.equal(r.isError, false, "the shown call runs as is: " + r.text);
-      assert.ok(r.text.includes("line"), r.text);
+      assert.ok(r.text.includes(OUTPUT_CAP * 5 + " B"), r.text); // D-1576-DENY-WHOLE-1: it read the whole file
       assert.ok(Buffer.byteLength(r.text) < OUTPUT_CAP, String(Buffer.byteLength(r.text)));
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1576: the Read deny call was `head "$CTX_FILE"`: copied as is it gave back the first 10 lines of a 31,098 B file,
+  // and nothing in the reply said so, so the rest of the file was lost to the agent without a sign. D-1576-DENY-WHOLE-1:
+  // the shown call reads the whole file in the sandbox. The reply stays small and names the bytes it read, and the
+  // ctx_search call it ends on gives the file back in order, page by page, byte for byte.
+  test("[#1576] D-1576-DENY-WHOLE-1: the Read deny call reaches the whole file: its reply names the size and pages it back in order", async () => {
+    const { ctxExecute } = await import("../src/core/tools/execute.ts");
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-1576-")));
+    try {
+      const big = join(root, "big.txt");
+      const text = Array.from({ length: 7000 }, (_, i) => "line " + (i + 1)).join("\n");
+      writeFileSync(big, text);
+      const d = decide({ event: "PreToolUse", agent: "claude-code", sessionId: "s", cwd: root, tool: { name: "Read", canonicalName: "Read", input: { file_path: big } } }, getAdapter("claude-code"), [], root);
+      assert.equal(d.kind, "deny");
+      const [call] = shownExecuteCalls(d.reason);
+      const ctx = { project: { projectKey: "1".repeat(16), projectDir: join(root, "p"), dbPath: join(root, "p", "c.db"), worktree: root, containmentRoot: root, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, sessionId: "s", turn: 1, signal: new AbortController().signal };
+      const r = await ctxExecute.handler(call, ctx);
+      assert.equal(r.isError, false, r.text);
+      assert.ok(Buffer.byteLength(r.text) < OUTPUT_CAP / 4, "the reply stays small: " + Buffer.byteLength(r.text) + " B");
+      assert.ok(r.text.includes(Buffer.byteLength(text) + " B"), "the reply names the bytes it read: " + r.text.slice(0, 200));
+      const literal = (s) => new Function("return " + s)();
+      const m = /ctx_search\((\{.*\})\)$/.exec(r.text);
+      assert.ok(m, "the reply ends on a ctx_search call: " + r.text.slice(-200));
+      let args = literal(m[1]);
+      let got = "";
+      for (let page = 0; args !== null; page++) {
+        assert.ok(page < 10, "the pages end");
+        const lines = (await ctxSearch.handler(args, ctx)).text.split("\n");
+        assert.ok(lines[0].includes("in order, bytes "), lines[0]);
+        const more = lines.at(-1).startsWith("More: ctx_search(") ? lines.pop() : null;
+        got += lines.slice(1).join("\n");
+        args = more === null ? null : literal(more.slice("More: ctx_search(".length, -1));
+      }
+      assert.equal(got, text, "the pages give the whole file back in order");
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -899,7 +937,7 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
 
   // D-R54-OWN-FILE-LINK-1 (#1345, EarthChen): "~/.claude/skills/<skill> as a symlink to a dir outside ~/.claude": the Read
   // of a 24,051 B reference .md is denied, the same file in a real dir is allowed. A link the user made in their own config
-  // dir counts; data through the link and the link target by its own path keep the normal rules.
+  // dir counts; data through the link keeps the normal rules (the link target by its own path counts too since #1578).
   test("D-R54-OWN-FILE-LINK-1: a skill file over the cap under a symlinked skill dir is never denied (#1345)", () => {
     const { root, cfg, done } = ownLayout();
     const ext = realpathSync(mkdtempSync(join(tmpdir(), "cm-1345t-")));
@@ -916,7 +954,8 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
       assert.equal(decide(ev("Bash", { command: "cat " + ref }, root), CODEX_ROW(), [], root).kind, "allow", "cat linked ref");
       assert.equal(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: ref }, cwd: root }, new Error("x")).stdout?.includes("deny") ?? false, false, "fallback linked ref");
       assert.equal(decide(ev("Read", { file_path: join(cfg, "skills", "linked", "references", "log.jsonl") }, root), CC, [], root).kind, "deny", "data through the link");
-      assert.equal(decide(ev("Read", { file_path: join(target, "references", "api.md") }, root), CC, [], root).kind, "deny", "the target by its own path");
+      // D-1578-OWN-LINK-SOURCE-1 (#1578): the target by its own path is the same installed skill.
+      assert.deepEqual(decide(ev("Read", { file_path: join(target, "references", "api.md") }, root), CC, [], root), { kind: "allow" }, "the target by its own path");
       // isOwnFile gets the path as the tool gave it, before path.resolve: resolve folds "linked/.." to "skills", but the OS
       // reads <link target>/../outside.md, which is outside every own dir (review r54 cc-skill-symlink round 2).
       writeFileSync(join(ext, "outside.md"), "# rule line\n".repeat(2000));
@@ -929,6 +968,47 @@ describe("ADR-0008 security rules (ported from v1)", { concurrency: CONC }, () =
     } finally {
       done();
       rmSync(ext, { recursive: true, force: true });
+    }
+  });
+
+  // #1578 (Codex, Skillshare): one copy of a skill, linked into each agent's skills dir. `cat .codex/skills/demo/SKILL.md`
+  // passed whole (D-R54-OWN-FILE-LINK-1), the same file by its source path was denied as an 18,000 B file over the cap.
+  // D-1578-OWN-LINK-SOURCE-1: a Markdown file inside the target of a link in the agent's skills dir (or of the skills dir
+  // itself) is that agent's own skill file by either path. Other Markdown next to the skill and data in it keep the rules.
+  test("[#1578] D-1578-OWN-LINK-SOURCE-1: a linked skill read by its source path passes whole; files next to it keep the rules", () => {
+    const { root, cfg, done } = ownLayout();
+    const ext = realpathSync(mkdtempSync(join(tmpdir(), "cm-1578s-")));
+    const codexHome = realpathSync(mkdtempSync(join(tmpdir(), "cm-1578c-")));
+    const oldCodex = process.env.CODEX_HOME;
+    try {
+      const big = "instruction\n".repeat(1500);
+      for (const f of [join(ext, "skills", "demo", "SKILL.md"), join(ext, "skills", "demo", "log.jsonl"), join(ext, "notes.md"), join(ext, "skills", "other", "SKILL.md"), join(ext, "shared", "tool", "SKILL.md")]) {
+        mkdirSync(join(f, ".."), { recursive: true });
+        writeFileSync(f, big);
+      }
+      symlinkSync(join(ext, "skills", "demo"), join(cfg, "skills", "demo"));
+      const source = join(ext, "skills", "demo", "SKILL.md");
+      assert.deepEqual(decide(ev("Read", { file_path: source }, root), CC, [], root), { kind: "allow" }, "the source path of a linked skill");
+      assert.equal(decide(ev("Bash", { command: "cat " + source }, root), CODEX_ROW(), [], root).kind, "allow", "cat the source path");
+      assert.equal(decide(ev("Bash", { command: "cat " + join(cfg, "skills", "demo", "SKILL.md") }, root), CODEX_ROW(), [], root).kind, "allow", "cat through the link (#1345)");
+      assert.equal(failureOutput("claude-code", { hook_event_name: "PreToolUse", tool_name: "Read", tool_input: { file_path: source }, cwd: root }, new Error("x")).stdout?.includes("deny") ?? false, false, "fallback");
+      assert.equal(isOwnFile("claude-code", join(ext, "skills"), join("demo", "SKILL.md")), true, "a relative source path");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "skills", "demo", "log.jsonl") }, root), CC, [], root).kind, "deny", "data in the linked skill");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "notes.md") }, root), CC, [], root).kind, "deny", "Markdown next to the skill dir");
+      assert.equal(decide(ev("Read", { file_path: join(ext, "skills", "other", "SKILL.md") }, root), CC, [], root).kind, "deny", "a skill that is not linked");
+      assert.equal(isOwnFile("codex", root, source, { HOME: root, CODEX_HOME: codexHome }), false, "another agent's link does not count");
+      // Codex, the reporter's host: its skills dir is itself a link to the shared copy.
+      process.env.CODEX_HOME = codexHome;
+      symlinkSync(join(ext, "shared"), join(codexHome, "skills"));
+      const tool = join(ext, "shared", "tool", "SKILL.md");
+      const cx = { event: "PreToolUse", agent: "codex", sessionId: "s", cwd: root, tool: { name: "Bash", canonicalName: "Bash", input: { command: "cat " + tool } } };
+      assert.equal(decide(cx, CODEX_ROW(), [], root).kind, "allow", "codex: cat the source of a linked skills dir");
+      assert.equal(decide({ ...cx, tool: { ...cx.tool, input: { command: "cat " + join(ext, "notes.md") } } }, CODEX_ROW(), [], root).kind, "deny", "codex: an unrelated file");
+    } finally {
+      if (oldCodex === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = oldCodex;
+      done();
+      rmSync(ext, { recursive: true, force: true });
+      rmSync(codexHome, { recursive: true, force: true });
     }
   });
 
