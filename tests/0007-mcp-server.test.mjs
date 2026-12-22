@@ -164,6 +164,42 @@ describe("ADR-0004 server entry and exit guard", () => {
     assert.ok(C.EXIT_DRAIN_MS < C.EXIT_SIGTERM_MS);
   });
 
+  // #1639: two requests in flight under one id (a multiplexing client) were one entry, so the first reply made the drain
+  // idle and the exit could cut the second reply. #1640: a notification carrying an id (notifications/progress) entered
+  // the set and held the exit the whole EXIT_DRAIN_MS, waiting for a reply notifications never get.
+  test("[#1639 #1640] D-1639-DRAIN-COUNT-1: the drain counts each request with an id, and a notification is never a request", (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const { requestDrain } = lifecycle;
+    const calls = [];
+    const d = requestDrain();
+    d.read({ jsonrpc: "2.0", id: 7, method: "tools/call" });
+    d.read({ jsonrpc: "2.0", id: 7, method: "tools/call" });
+    d.whenIdle(() => calls.push("idle-dup"));
+    d.sent({ jsonrpc: "2.0", id: 7, result: {} });
+    assert.deepEqual(calls, [], "one of the two id-7 requests still waits for its reply");
+    d.sent({ jsonrpc: "2.0", id: 7, result: {} });
+    assert.deepEqual(calls, ["idle-dup"]);
+    // a cancel settles one request of the id, not both
+    d.read({ jsonrpc: "2.0", id: 8, method: "tools/call" });
+    d.read({ jsonrpc: "2.0", id: 8, method: "tools/call" });
+    d.read({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 8 } });
+    d.whenIdle(() => calls.push("idle-cancel"));
+    assert.deepEqual(calls, ["idle-dup"]);
+    d.sent({ jsonrpc: "2.0", id: 8, result: {} });
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel"]);
+    // a reply with no request read (or a second reply) never goes below zero
+    d.sent({ jsonrpc: "2.0", id: 8, result: {} });
+    d.read({ jsonrpc: "2.0", id: 9, method: "tools/call" });
+    d.whenIdle(() => calls.push("idle-9"));
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel"], "id 9 still waits");
+    d.sent({ jsonrpc: "2.0", id: 9, result: {} });
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel", "idle-9"]);
+    // #1640: a progress notification with an id is idle at once, no EXIT_DRAIN_MS wait
+    d.read({ jsonrpc: "2.0", id: 5, method: "notifications/progress", params: { progressToken: 1, progress: 1 } });
+    d.whenIdle(() => calls.push("idle-progress"));
+    assert.deepEqual(calls, ["idle-dup", "idle-cancel", "idle-9", "idle-progress"]);
+  });
+
   // D-CR2-SID-1: the MCP server uses the session id the hooks journal under, when the host exposes it.
   test("sessionIdOf: _meta first, then the host session env, then mcp:<serverId>", async () => {
     const { sessionIdOf } = await import("../src/entries/server.ts");
@@ -425,6 +461,40 @@ describe("ADR-0007 call shape on every host", () => {
     const init = await hello(client);
     assert.ok(init.capabilities.experimental?.[SANDBOX_META] !== undefined, JSON.stringify(init.capabilities));
     await client.close();
+  });
+
+  // #1642: serverInfo said version "dev" in every install. The bundle's own package.json holds the installed version
+  // (ctx_doctor D1 reads it), so initialize names it.
+  test("[#1642] D-1642-SERVER-VERSION-1: initialize names the bundle's package.json version in serverInfo", async (t) => {
+    const client = codexClient(repo);
+    t.after(() => client.kill());
+    const init = await hello(client);
+    const { readFileSync: readText } = await import("node:fs");
+    const want = JSON.parse(readText(join(bundleDir, "package.json"), "utf8")).version;
+    assert.equal(init.serverInfo?.version, want, JSON.stringify(init.serverInfo));
+    assert.notEqual(want, "dev");
+    await client.close();
+  });
+
+  // #1641: resolveAgent re-runs per tool call (A3), and printed "context-mode: unknown --agent <x>" on each one, so a
+  // long session with a mistyped value filled stderr with one line per call. The line goes out once per value.
+  test("[#1641] D-1641-AGENT-ONCE-1: an unknown --agent is reported once, however many tool calls follow", { timeout: 60000 }, async () => {
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, [join(bundleDir, "server.mjs"), "--agent", "bogus"], { cwd: repo, env: { ...process.env, HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo }, stdio: ["pipe", "pipe", "pipe"] });
+    let err = "";
+    let out = "";
+    child.stderr.on("data", (d) => { err += d; });
+    child.stdout.on("data", (d) => { out += d; });
+    const frames = [{ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "t", version: "0" } } },
+      { jsonrpc: "2.0", method: "notifications/initialized" },
+      ...[2, 3, 4].map((id) => ({ jsonrpc: "2.0", id, method: "tools/call", params: { name: "ctx_stats", arguments: {} } }))];
+    for (const f of frames) child.stdin.write(JSON.stringify(f) + "\n");
+    for (const end = Date.now() + 30000; out.split("\n").filter((l) => l.includes('"id":4')).length === 0 && Date.now() < end; ) await new Promise((r) => setTimeout(r, 50));
+    child.stdin.end();
+    await new Promise((r) => child.once("exit", r));
+    assert.ok(out.includes('"id":4'), "the calls were answered: " + out.slice(0, 400));
+    const lines = err.split("\n").filter((l) => l.includes("unknown --agent bogus"));
+    assert.equal(lines.length, 1, err);
   });
 
   test("codex native plugin: started in the plugin dir, a relative path resolves in the _meta workspace (ctx_index application.log)", async (t) => {
@@ -929,6 +999,31 @@ describe("ADR-0007 call shape on every host", () => {
       assert.ok(oneLine(r.content[0].text), r.content[0].text);
     }
     await client.close();
+  });
+
+  // #1633: the session id guard took "\\" (on POSIX a plain file name character, so a folder named "a\\b" with the
+  // scratchpad layout under it was granted), and a claude-<uid> folder this uid owns but cannot list threw out of the
+  // call (readdirSync), so a path= call outside the project failed with an internal error, not the boundary line.
+  const AS_USER = posixOnly.skip || (process.getuid() === 0 && "a root user lists every folder");
+  test("[#1633] D-1633-SCRATCHPAD-GUARD-1: a session id with a backslash gets no scratchpad, and an unlistable user folder is no scratchpad", { skip: AS_USER }, async (t) => {
+    const s = ccScratch(t, "a\\b", "log.md", "# Log\n");
+    let client = await ccClient(t, s.env);
+    let res = await ccCall(client, "ctx_index", { path: join(s.pad, "log.md") }, [repo]);
+    await client.close();
+    assert.equal(res.r.isError, true, "a backslash id is never a Claude Code session id: " + res.r.content[0].text);
+    const u = ccScratch(t, "sess-1633", "log.md", "# Log\n");
+    const userDir = join(u.tmpRoot, `claude-${process.getuid()}`);
+    client = await ccClient(t, u.env);
+    chmodSync(userDir, 0o300);
+    try {
+      res = await ccCall(client, "ctx_index", { path: join(u.tmpRoot, "loose.md") }, [repo]);
+    } finally {
+      chmodSync(userDir, 0o700);
+      await client.close();
+    }
+    assert.equal(res.r.isError, true, res.r.content[0].text);
+    assert.equal(res.r.content[0].text.includes("Internal error"), false, "the boundary line, not an internal error: " + res.r.content[0].text);
+    assert.ok(oneLine(res.r.content[0].text), res.r.content[0].text);
   });
 
   // #1491: Claude Code 2.1.337 and later (2.1.346 in the report) can put the scratchpad at
