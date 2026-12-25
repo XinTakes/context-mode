@@ -68,7 +68,9 @@ export interface ProjectContext {
   projectDir: string;      // ~/.context-mode/projects/<projectKey>
   dbPath: string;          // <projectDir>/context.db
   worktree: string;        // realpath of this worktree root
-  containmentRoot: string; // git common dir parent; all worktrees inside (#954, #1294)
+  containmentRoot: string; // D-SEC-CONTAIN-1: this session's worktree (messages name it); was the git common dir parent (#954, #1294)
+  containmentRoots?: readonly string[]; // D-SEC-CONTAIN-1: the roots a tool path may be in (this worktree and every registered worktree); absent = [containmentRoot]
+  startDir?: string;       // D-SEC-RULE-FILES-1: realpath of the folder the session started in (CLAUDE_PROJECT_DIR); absent = worktree
   agent: AgentId;
   source: ProjectSourceKind;
 }
@@ -179,6 +181,7 @@ export interface SimpleCommand {
   insideConstruct?: string;    // DECISIONS-r9 P1: "case", or the function's name
   wrappedBy?: string[];        // impl/08 §3.1: unwrapped wrappers, outermost first
   wrapperLevels?: string[];    // D-SEC-WRAP-1: the words at each peeled wrapper, outermost first (set only when peeled)
+  readsStdin?: true;           // D-SEC-SHELL-1: a shell or interpreter that runs a script it reads from stdin (set only when true)
 }
 
 // DECISIONS-r9 P2: the only six ParseError codes.
