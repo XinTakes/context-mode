@@ -3914,6 +3914,73 @@ describe("PRD-v2 section 8 / ctx_index", () => {
     }
   });
 
+  // D-SEC-SEARCH-LINK-1 (L5 x S0): a file indexed by a link name before a Read deny rule covered its target stayed in
+  // every search and resume reply (alias.txt -> .env, then Read(.env)): the stored label was matched as written only, while
+  // the S0 check (readRuleHit) that refuses ctx_index(alias.txt) also reads the link hops and the real path. Records an older
+  // build made are the same rows, so they are covered with no purge.
+  test("[D-SEC-SEARCH-LINK-1] a source indexed by a link name before a Read deny rule covered its target is out of ctx_search and ctx_resume", { skip: process.platform === "win32" ? "symlinks need a privilege on Windows" : false }, async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "cm-l5-link-")));
+    const home = join(root, "home");
+    const proj = join(root, "proj");
+    mkdirSync(join(home, ".claude"), { recursive: true });
+    mkdirSync(join(proj, "secret"), { recursive: true });
+    writeFileSync(join(proj, ".env"), "API_TOKEN=lfivelinkenvword\n");
+    writeFileSync(join(proj, "secret", "key.txt"), "lfivelinkdirword here\n");
+    writeFileSync(join(proj, "open.txt"), "lfivelinkopenword here\n");
+    symlinkSync(".env", join(proj, "alias.txt")); // a relative link to a denied file
+    symlinkSync("alias.txt", join(proj, "chain.txt")); // a chained link
+    symlinkSync("secret", join(proj, "aliasdir")); // a link to a denied folder
+    const savedHome = process.env.HOME;
+    const savedProfile = process.env.USERPROFILE;
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    try {
+      const k = "6".repeat(16);
+      const ctx = { project: { projectKey: k, projectDir: join(root, "projects", k), dbPath: join(root, "projects", k, "context.db"), worktree: proj, containmentRoot: proj, agent: "claude-code", source: "env:CLAUDE_PROJECT_DIR" }, agent: "claude-code", sessionId: "s-l5-link", turn: 1, signal: new AbortController().signal };
+      for (const path of ["alias.txt", "chain.txt", "aliasdir/key.txt", "open.txt"]) {
+        assert.equal((await ctxIndex.handler({ path }, ctx)).isError, false, path);
+      }
+      const db = await openDb(ctx.project);
+      try {
+        appendEvent(db, { session_id: "s-l5-link", worktree: proj, agent: "claude-code", kind: "prompt", tool: null, key: null, path: null, ok: 1, exit_code: null, bytes: 0, body: "lfivelinkopenword", turn: 1, sandbox_bytes: 0, returned_bytes: 0 });
+      } finally { closeDb(db); }
+      const search = (input) => ctxSearch.handler(input, ctx);
+      const { ctxResume } = await import("../src/core/tools/resume.ts");
+      assert.ok((await search({ queries: ["lfivelinkenvword"] })).text.includes("lfivelinkenvword"), "no rule yet: found");
+      writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Read(.env)", "Read(./secret/**)"] } }));
+      for (const word of ["lfivelinkenvword", "lfivelinkdirword"]) {
+        const hit = await search({ queries: [word] });
+        assert.ok(!hit.text.includes(word), hit.text);
+      }
+      assert.ok((await search({ queries: ["lfivelinkopenword"] })).text.includes("lfivelinkopenword here"));
+      for (const [source, rule] of [["alias.txt", "Read(.env)"], ["chain.txt", "Read(.env)"], ["aliasdir/key.txt", "Read(./secret/**)"]]) {
+        const named = await search({ queries: ["here"], source });
+        assert.equal(named.isError, true, named.text);
+        assert.equal(named.text, C.USER_DENY_REASON_PREFIX + rule);
+      }
+      const timeline = await search({ queries: [], sort: "timeline" });
+      for (const label of ["alias.txt ", "chain.txt ", "aliasdir/key.txt "]) assert.ok(!timeline.text.includes(label), timeline.text);
+      assert.ok(timeline.text.includes("open.txt"), timeline.text);
+      const resume = await ctxResume.handler({}, ctx);
+      for (const label of ["alias.txt", "chain.txt", "aliasdir/key.txt"]) assert.ok(!resume.text.includes(label), resume.text);
+      assert.ok(resume.text.includes("open.txt"), resume.text);
+      // The targets removed since (.env and secret/ gone, the links left dangling): readlink still names them, so the
+      // stored text stays out. A new rule set checks every source again, as a new server does.
+      rmSync(join(proj, ".env"));
+      rmSync(join(proj, "secret"), { recursive: true });
+      writeFileSync(join(home, ".claude", "settings.json"), JSON.stringify({ permissions: { deny: ["Read(.env)", "Read(./secret/**)", "Bash(rm:*)"] } }));
+      for (const word of ["lfivelinkenvword", "lfivelinkdirword"]) {
+        const hit = await search({ queries: [word] });
+        assert.ok(!hit.text.includes(word), "dangling link: " + hit.text);
+      }
+      assert.ok((await search({ queries: ["lfivelinkopenword"] })).text.includes("lfivelinkopenword here"));
+    } finally {
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedProfile === undefined) delete process.env.USERPROFILE; else process.env.USERPROFILE = savedProfile;
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   // D-SEC-WEBFETCH-1 (H4): the user's WebFetch rules (`WebFetch(domain:host)`, a URL glob, the bare name) never reached
   // ctx_index(url), and a redirect went to any host. The deny and ask rules now apply to the URL and to every redirect hop,
   // before the hop is fetched.
