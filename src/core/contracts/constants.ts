@@ -67,9 +67,23 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const named = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? [] : [intent];
   const queries = asked === "" ? named : [...named, asked];
-  const source = JSON.stringify(handle);
-  const list = queries.length === 0 ? '""' : queries.map((q) => JSON.stringify(q)).join(",");
-  return "Cut, " + bytes + " B. Call " + prefix + "ctx_search({queries:[" + list + "], source:" + source + "})" + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+  return "Cut, " + bytes + " B. " + searchCall(queries, handle, prefix) + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+}
+function searchCall(queries: readonly string[], handle: string, prefix: string): string {
+  return "Call " + prefix + "ctx_search({queries:[" + (queries.length === 0 ? [""] : queries).map((q) => JSON.stringify(q)).join(",") + "], source:" + JSON.stringify(handle) + "})";
+}
+// D-1661-OMP-STATUS-1 (#1661): the handle line in shorter and shorter forms, for a preview that needs bytes for a state line:
+// first with no "in order" note (the ctx_search description names queries:[""] itself, D-1372-ORDERED-READ-1), then the
+// prompt words alone, then the ordered read alone, last with no byte count.
+export function SHORT_HANDLE_LINES(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string[] {
+  const words = asked === "" ? [] : [asked];
+  const all = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? words : [intent, ...words];
+  return [...[all, words, []].map((q) => "Cut, " + bytes + " B. " + searchCall(q, handle, prefix)), "Cut. " + searchCall([], handle, prefix)];
+}
+// D-1661-OMP-STATUS-1: the state lines of a replaced omp bash output. Plain words, as the ctx_batch exit lines (D-1604-BATCH-EXITS-1).
+export const OUTPUT_INCOMPLETE_LINE = "output incomplete";
+export function JOB_RUNNING_LINE(jobId: string): string {
+  return "running: job " + jobId;
 }
 // D-1480-STUB-READ-1 (#1480, ADR-0027 FR2 and line 83): the handle line of a whole Read (RANGE_READ_TOOLS; a ranged Read
 // passes whole). It says the file is stored whole and names the ordered read as the one call: queries:[""] gives the
@@ -1137,6 +1151,16 @@ export const SETUP_BACKUP_DIR_NAME = "backups"; // <data root>/backups/<run id>/
 export const SETUP_MANIFEST_FILE = "manifest.json"; // #1327 D-1327-CODEX-ENV-1: the doctor reads which Codex config.toml setup wrote
 export const CODEX_HOME_ENV = "CODEX_HOME"; // D-N6-CODEX-HOME-2: Codex reads config.toml and hooks.json from here (default ~/.codex)
 export const COPILOT_HOME_ENV = "COPILOT_HOME"; // D-WIN-COPILOT-HOME-1: Copilot CLI replaces ~/.copilot as a whole with it (hooks/, skills/)
+// #1664 #1665 D-1664-COPILOT-MARKET-D3-1: Copilot CLI 1.0.129 copies a Marketplace plugin to <copilot dir>/installed-plugins/
+// <marketplace>/<plugin> (a direct install: <marketplace> = _direct) and records it in <copilot dir>/config.json (JSONC).
+export const COPILOT_STATE_FILE = "config.json";
+export const COPILOT_INSTALLED_KEY = "installedPlugins"; // [{ name, marketplace, cache_path, enabled }]
+export const COPILOT_INSTALLED_DIR = "installed-plugins";
+export const COPILOT_DIRECT_DIR = "_direct";
+export const COPILOT_PLUGIN_SUBDIR = "plugin"; // <plugin>/.github/plugin/{plugin,hooks}.json (D-1646-COPILOT-MARKET-1)
+export const COPILOT_PLUGIN_MANIFEST = "plugin.json";
+// Copilot's own verbs (1.0.129 --help): refresh the catalog, then update the plugin; npm + setup adds a second, standalone install.
+export const COPILOT_MARKET_UPDATE = `copilot plugin marketplace update ${PLUGIN_MARKETPLACE_NAME} && copilot plugin update ${SERVER_KEY}@${PLUGIN_MARKETPLACE_NAME}`;
 export const COPILOT_SESSION_CWD_ENV = "COPILOT_SESSION_CWD"; // D-1646-COPILOT-SESSION-CWD-1: the session folder Copilot CLI (1.0.129) gives a plugin server it starts in the plugin dir
 export const GEMINI_CLI_HOME_ENV = "GEMINI_CLI_HOME"; // D-R38-GEMINI-HOME-1: gemini-cli homedir() reads it before os.homedir(); <it>/.gemini holds settings.json and extensions/
 export const KIRO_HOME_ENV = "KIRO_HOME"; // D-WIN-KIRO-HOME-1: Kiro CLI V3 global dir override (hooks/, settings/mcp.json, skills/, agents/); default ~/.kiro
