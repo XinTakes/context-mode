@@ -276,7 +276,7 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
 
   // #1612 D-1612-BG-TIMEOUT-1: a background run got no lifecycle after the handoff, so timeoutMs bounded only the
   // launcher's start. An explicit timeoutMs now bounds the background tree (the group the reply's pid leads); without
-  // it the tree runs until it ends, as before (background is the way past EXEC_TIMEOUT_MS: the TIMEOUT fix line).
+  // it the tree runs until it ends, as before (a dev server has no bound).
   test("[#1612] D-1612-BG-TIMEOUT-1: background with timeoutMs ends its tree at the bound; without timeoutMs it keeps running", async () => {
     if (process.platform === "win32") return;
     const root = mkdtempSync(join(tmpdir(), "cm-bg1612-"));
@@ -302,6 +302,35 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
       assert.equal(live(freePid), true, "a background run without timeoutMs keeps running");
     } finally {
       for (const p of pids) { try { process.kill(-p, "SIGKILL"); } catch {} try { process.kill(p, "SIGKILL"); } catch {} }
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // #1669 D-1669-EXEC-CEILING-1: EXEC_TIMEOUT_MS is the default, not the most a caller may ask for. The ceiling is the
+  // longest delay a Node timer takes: one more ms and setTimeout fires after 1 ms, so the schema still refuses it.
+  test("[#1669] D-1669-EXEC-CEILING-1: timeoutMs past EXEC_TIMEOUT_MS runs and returns the output, awaited; the timer limit is the ceiling", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1669-"));
+    const NODE_TIMER_MAX = 2 ** 31 - 1;
+    const run = (timeoutMs) => ctxExecute.handler({ language: "javascript", code: "setTimeout(() => console.log('LONG'), 300)", timeoutMs }, ctxFor(root));
+    try {
+      for (const ms of [C.EXEC_TIMEOUT_MS + 1, NODE_TIMER_MAX]) {
+        const out = await run(ms);
+        assert.equal(out.isError, false, out.text);
+        assert.equal(out.text, "LONG\n");
+      }
+      assert.equal((await run(NODE_TIMER_MAX + 1)).isError, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  // ctx_batch has no timeoutMs and no background field, so the shared line names the tool that has them.
+  test("[#1669] D-1669-EXEC-CEILING-1: a ctx_batch timeout names ctx_execute, whose timeoutMs can be larger", async () => {
+    const root = mkdtempSync(join(tmpdir(), "cm-1669b-"));
+    try {
+      const out = await runBatch({ commands: ["sleep 5"], queries: ["x"] }, ctxFor(root), 500, C.RETENTION_SIZE_CAP_BYTES);
+      assert.ok(out.text.includes("Timed out after 500 ms. Fix: pass ctx_execute a larger timeoutMs"), out.text);
+    } finally {
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -445,7 +474,7 @@ describe("PRD-v2 section 9: ctx_execute", { concurrency: CONC }, () => {
     if (process.platform === "win32") return;
     const parsed = ctxExecuteSchema.parse({ language: "shell", code: "true" });
     assert.equal(parsed.timeoutMs, undefined); // no zod .default(): the only server timer is EXEC_TIMEOUT_MS
-    assert.equal(ctxExecuteSchema.safeParse({ language: "shell", code: "true", timeoutMs: C.EXEC_TIMEOUT_MS + 1 }).success, false);
+    assert.equal(ctxExecuteSchema.safeParse({ language: "shell", code: "true", timeoutMs: C.EXEC_TIMEOUT_MAX_MS + 1 }).success, false); // D-1669-EXEC-CEILING-1
     const root = tmpRoot("nodef");
     try {
       const out = await ctxExecute.handler({ language: "shell", code: "sleep 3; echo done-xyz" }, ctxFor(root));
