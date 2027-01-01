@@ -451,7 +451,7 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
   test("#1358 main-session MCP result: query is never empty, and the search.mjs line returns a middle line from any cwd", async () => {
     const p = post({ tool_use_id: "tu-mcp", tool_name: "mcp__atlassian__getJiraIssue", tool_input: { issueIdOrKey: "X" }, tool_response: [{ type: "text", text: big(400, "JIRA") }] });
     const r = await replaced(p);
-    // D-1439-ORDERED-HANDLE-1: the handle line now also names the ordered read ([""] in order); the main query
+    // D-1439-ORDERED-HANDLE-1: the handle line now also names the ordered read ([""] for all); the main query
     // itself is still never empty (#1358): it is the tool name.
     assert.equal(r.includes(CC + 'ctx_search({queries:[""]'), false, r);
     assert.ok(r.includes(CC + "ctx_search({queries:[\"mcp__atlassian__getJiraIssue\"]"), "the main pointer stays: " + r);
@@ -546,6 +546,17 @@ describe("ADR-0016: replace pointer the caller can call (#1342, #1358)", () => {
     }
   });
 
+  test("[#1651] D-1651-LAYOUT-1: a replaced Bash output reads back with its own blank lines and CR", async () => {
+    for (const text of [Array.from({ length: 600 }, (_, i) => "line " + i).join("\n\n\n") + "\n", Array.from({ length: 700 }, (_, i) => "row " + i + "\r\n").join("")]) {
+      const r = await replaced(bash1466(sid1466(), "cat gaps-" + text.length + ".txt", text));
+      const s = runTwin(twinOf(r), "");
+      assert.equal(s.status, 0, s.stderr);
+      const n = Buffer.byteLength(text);
+      assert.ok(s.stdout.slice(0, s.stdout.indexOf("\n")).endsWith(" in order, bytes 0-" + n + " of " + n + ":"), s.stdout.slice(0, 200));
+      assert.ok(s.stdout.slice(s.stdout.indexOf("\n") + 1) === text + "\n", JSON.stringify(s.stdout.slice(0, 200)));
+    }
+  });
+
   test("#1466 the agent's Bash call that runs the printed search.mjs twin passes whole; a search.mjs of another dir is still replaced", async () => {
     const text = big(400, "issue");
     const S1 = sid1466();
@@ -607,6 +618,17 @@ describe("ADR-0016: run wrapper", { concurrency: CONC }, () => {
     const r = run([b64("echo hello"), b64("[]")]);
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stdout, "exit 0 · 6 B\nhello\n");
+  });
+
+  test("[#1650] D-1650-STDERR-OK-1: run.mjs names the stderr of a command that exits 0, and its search.mjs call reads it", (t) => {
+    const { run, search } = fixture(t);
+    const short = run([b64("echo hello; echo 'WARN old' >&2"), b64("[]")]);
+    assert.deepEqual([short.status, short.stdout], [0, "exit 0 · 6 B\nhello\nstderr: WARN old\n"]);
+    const long = run([b64("echo hello; i=0; while [ $i -lt 40 ]; do i=$((i+1)); echo \"WARN $i\" >&2; done"), b64("[]")]);
+    const m = long.stdout.match(/\nstderr, \d+ B: node .*search\.mjs\S* (\d+) ''\n$/);
+    assert.ok(long.status === 0 && m, long.stdout);
+    const read = search([m[1], ""]);
+    assert.ok(read.stdout.includes("WARN 1\n") && read.stdout.includes("WARN 40"), read.stdout);
   });
 
   test("[M3] run.mjs: the subagent sees the command's own exit code", (t) => {

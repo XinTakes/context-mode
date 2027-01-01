@@ -16,6 +16,7 @@ import {
 import type {
   AdapterRow, CanonicalHookEvent, Decision, DbHandle, EventKind, HookOutput, ProjectContext, ToolCall, ToolResultInfo,
 } from "../contracts/types.ts";
+import { codexRunHead, modelRunExit } from "./codex-run.ts";
 import { getAdapter, hasRecall, hasReplace } from "../../adapters/table.ts";
 import { decide, ownFileDump, runWrapperCommand } from "../policy/decide.ts";
 import { substitutions } from "../policy/lexer.ts";
@@ -31,7 +32,7 @@ import { metaGet, metaSet, metaTake } from "../store/db.ts";
 import { hostPidOf, writeHostSession } from "../store/host-session.ts";
 import { betKeyOfLabel, clearLostBets, hasBet, isLostBet, markLostBet, noteBet } from "../store/lost-bet.ts";
 import { canonicalKey } from "../journal/append.ts";
-import { hasAgentRows, hasSessionRows, lastSessionSeq, parseCompactBoundary, readLastPrompt, readMaxSeq, readRecallRows, readSessionEvents, readStateRows } from "../journal/read.ts";
+import { hasSessionRows, lastSessionSeq, parseCompactBoundary, readLastPrompt, readMaxSeq, readRecallRows, readSessionEvents, readStateRows } from "../journal/read.ts";
 import { queryUnits, readMaxSourceId, recallQueryText, sourceHandle, type SourceDraft } from "../store/fts.ts";
 import { renderState } from "../compaction/render.ts";
 import { pickRecall } from "../compaction/recall.ts";
@@ -211,6 +212,10 @@ async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: Pr
   if (row.compactDelivery === "opencode-cache" && metaTake(db, PENDING_COMPACT_META_PREFIX + ev.sessionId) !== null) {
     return { kind: "hint", text: compactText(db, ev, row), onceKey: PENDING_COMPACT_KEY };
   }
+  // D-1670-RESUME-ROWS-1 (#1670): ctx_resume reads this session only, so the hint goes out when the journal holds a row
+  // of it. An in-process row keeps its hint: the text is part of the system prompt, whose bytes stay the same for the
+  // whole session (ADR-0021, D-1431-PI-RESTART-1), and there the first prompt is queued before this event.
+  if (row.installMode !== "in-process" && !hasSessionRows(db, ev.sessionId)) return ALLOW;
   if (!shouldHint(db, ev.sessionId, RESUME_HINT_KEY)) return ALLOW;
   return { kind: "hint", text: withPrefix(RESUME_HINT, row), onceKey: RESUME_HINT_KEY }; // D-M3-H2-2
 }
@@ -219,8 +224,6 @@ async function sessionStart(ev: CanonicalHookEvent, row: AdapterRow, project: Pr
 
 async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision> {
   const body = ev.prompt ?? "";
-  // D-FU-GCH-2: decided before this turn's own prompt row is queued, so that row never counts as "something to resume".
-  const resume = await firstTurnResume(ev, row, project);
   // D-1532-HOST-MESSAGE-1: a host message is not a user prompt (ADR-0009 §1): no prompt row, no option echo, no recall.
   // Its whole text stays searchable as a session source named by its tag.
   const hostTag = hostMessageTag(ev.agent, body);
@@ -242,7 +245,6 @@ async function userPromptSubmit(ev: CanonicalHookEvent, row: AdapterRow, project
       return { kind: "hint", text: compactText(db, ev, row), onceKey: PENDING_COMPACT_KEY };
     }
   }
-  if (resume !== null) return resume;
   if (hostTag !== null) return ALLOW;
   return recall(ev, row, project, body);
 }
@@ -260,20 +262,6 @@ export function hostMessageTag(agent: AgentId, text: string): string | null {
     if (next === ">" || next === " " || next === "\n" || next === "\t" || next === "\r") return tag;
   }
   return null;
-}
-
-// D-FU-GCH-2: a row with no SessionStart hook (Gemini: hooks/hooks.json drops it, D-FU-GCH-1) gets the
-// resume hint on the first UserPromptSubmit of a session instead. First turn = the payload session id has
-// no journal row yet (a host-resumed session keeps its id and its rows, and the host replays that history
-// itself). The marker is the SessionStart one (RESUME_HINT_KEY, same session id), so the hint fires at most
-// once per session. It fires only when this worktree already holds a journal row of this agent.
-async function firstTurnResume(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectContext): Promise<Decision | null> {
-  if (row.eventMap.SessionStart !== undefined || ev.sessionId === "") return null;
-  const db = await hookDb(project);
-  if (hasSessionRows(db, ev.sessionId)) return null;
-  if (!shouldHint(db, ev.sessionId, RESUME_HINT_KEY)) return null;
-  if (!hasAgentRows(db, project.worktree, ev.agent)) return null;
-  return { kind: "hint", text: withPrefix(RESUME_HINT, row), onceKey: RESUME_HINT_KEY };
 }
 
 // ---------- DECISIONS-r11 (B) turn-boundary recall ----------
@@ -317,7 +305,7 @@ async function recall(ev: CanonicalHookEvent, row: AdapterRow, project: ProjectC
   const rows = readRecallRows(db, ev.sessionId, project.worktree, RECALL_MAX_ROWS, boundary.seq, boundary.late);
   const units = (room: number) =>
     queryUnits(db, ev.sessionId, recallQueryText(prompt), RECALL_UNIT_CANDIDATES, boundary.source, { room, deadline, startBy });
-  const picked = pickRecall(rows, prompt, new Set(seen), units, new Set(seenUnits));
+  const picked = pickRecall(rows, prompt, new Set(seen), units, new Set(seenUnits), ev.sessionId);
   if (picked.text === "") return ALLOW;
   // D-1401-SEEN-SPOOL-1 (#1401): the prompt path takes no write lock. The sent-once lists are written detached, like
   // the prompt row; under another writer's lock they wait in the spool, and readSeen reads them back from there.
@@ -592,7 +580,11 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   if (result.keep === true) return ALLOW; // D-M2-MCP-1: an MCP result with a non-text block stays as the host made it
   // ADR-0001: one path per row, no runtime fallback. A row with no replace channel gets no replace decision on
   // any path, the subagent one too (D-STATS-RET-2): its encoder drops it, so the model gets the whole output.
-  if (!hasReplace(row)) return ALLOW;
+  // D-1666-CODEX-REPLACE-1 (#1666): a Codex shell call is replaced only when its transcript says that the model made the
+  // call and how it ended. Else, and for a Codex subagent, the output stays whole.
+  const codexExit = ev.agent === "codex" && !isSubagentCall(ev) && tool.canonicalName === SHELL_TOOL && ev.transcript !== undefined && tool.callId !== undefined
+    ? modelRunExit(ev.transcript, tool.callId) : undefined;
+  if (!hasReplace(row) && codexExit === undefined) return ALLOW;
   // D-1558-NO-CTX-TOOLS-1 (#1558, as D-1382-NO-ROUTE-1): a host that did not take ctx_search has no call that opens the
   // handle, so the replace is a dead end: the output reaches it whole.
   if (ev.ctxTools === false) return ALLOW;
@@ -690,6 +682,7 @@ async function postReplace(ev: CanonicalHookEvent, row: AdapterRow, project: Pro
   const digest = shapeParts(text, rankQuery ?? intent, SHAPE_RETURN_BYTES); // D-M2-JSON-1
   const selected = digest !== null ? { text: digest.units, more: "" } : selectChunksInMemory(chunks, intent, budget, label, rankQuery);
   const output = selected.more !== null ? replaceOutput((digest?.header ?? "") + selected.text, pointer) : selected.text;
+  if (codexExit !== undefined) return { kind: "replace", output: codexRunHead(codexExit, text) + output };
   if (result.status === undefined || !caller.ctx) return { kind: "replace", output };
   const pointers = [handleLine, ...SHORT_HANDLE_LINES(intent, handle, result.bytes, row.toolNamePrefix, asked)];
   return { kind: "replace", output: withStatus(output, selected.text, result.status, pointers) };

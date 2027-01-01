@@ -242,8 +242,9 @@ import { DatabaseSync } from "node:sqlite";
   });
 
   // D-FU-OI-KIRO-1: Kiro CLI V3 SessionStart, payload shape from https://kiro.dev/docs/hooks/types/ (read 2026-10-23).
-  // Fresh git repo and temp HOME. Documented contract: exit 0 stdout goes to the agent context. First call of a
-  // session id prints the resume line; the same id again prints nothing (once per session, not a failure).
+  // Fresh git repo and temp HOME. Documented contract: exit 0 stdout goes to the agent context. A
+  // new session id prints nothing (D-1670-RESUME-ROWS-1: no journal row, so nothing to resume). A session with a
+  // prompt row prints the resume line once; the same id again prints nothing (once per session, not a failure).
   test("[M3] GP3/kiro-sessionstart-prints-once", async () => {
     const { mkdtempSync, mkdirSync, realpathSync, rmSync } = await import("node:fs");
     const { execFileSync } = await import("node:child_process");
@@ -259,6 +260,8 @@ import { DatabaseSync } from "node:sqlite";
       assert.ok(fx, "no recorded e2e/fixtures/kiro/<ver>/SessionStart.json");
       const payload = { ...JSON.parse(readFileSync(fx.filePath, "utf8")), cwd: proj, session_id: "gp3-kiro-session-1" };
       const env = { PATH: process.env.PATH, HOME: home, USERPROFILE: home };
+      const fresh = await runHookFixture(HOOK_BUNDLE, "kiro", payload, env);
+      for (const n of [1, 2, 3]) await runHookFixture(HOOK_BUNDLE, "kiro", { hook_event_name: "UserPromptSubmit", prompt: "hi", cwd: proj, session_id: "gp3-kiro-session-" + n }, env);
       const first = await runHookFixture(HOOK_BUNDLE, "kiro", payload, env);
       const second = await runHookFixture(HOOK_BUNDLE, "kiro", payload, env);
       const other = await runHookFixture(HOOK_BUNDLE, "kiro", { ...payload, session_id: "gp3-kiro-session-2" }, env);
@@ -266,7 +269,7 @@ import { DatabaseSync } from "node:sqlite";
       const noSid = await runHookFixture(HOOK_BUNDLE, "kiro", { hook_event_name: "SessionStart", cwd: proj }, env);
       const shape = (r) => ({ exitCode: r.exitCode, stdout: r.stdout, stderr: r.stderr });
       checkGolden("GP3", "kiro-sessionstart-prints-once", normalize({
-        first: shape(first), sameSessionAgain: shape(second), newSession: shape(other), legacyAgentSpawn: shape(legacy), noSessionId: shape(noSid),
+        newSession: shape(fresh), first: shape(first), sameSessionAgain: shape(second), otherSession: shape(other), legacyAgentSpawn: shape(legacy), noSessionId: shape(noSid),
       }, { home, proj }));
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -532,8 +535,8 @@ process.stdout.write(JSON.stringify({ loaded, out }));
 
   // The regression guard: these bytes are main's before #1661.
   const PLAIN_STUB = (bytes) => "check build result\ncheck build result\n\ncheck build result\ncheck build result\n"
-    + `Cut, ${bytes} B. Call ctx_search({queries:["check build"], source:"s0"}) ([""] in order)`;
-  const CLAUDE_STUB = 'check build result\ncheck build result\nCut, 6840 B. Call mcp__plugin_context-mode_context-mode__ctx_search({queries:["check build"], source:"s1"}) ([""] in order) Or run: node ';
+    + `Cut, ${bytes} B. Call ctx_search({queries:["check build"], source:"s0"}) ([""] for all)`;
+  const CLAUDE_STUB = 'check build result\ncheck build result\nCut, 6840 B. Call mcp__plugin_context-mode_context-mode__ctx_search({queries:["check build"], source:"s1"}) ([""] for all) Or run: node ';
 
   test("[M7] GP3/omp-bash-status-others-unchanged: normal, failed and settled bash results, odd details and other tools keep their bytes (#1661)", (t) => {
     const settled = (state) => ({ async: { state, jobId: "demo-811", type: "bash" } });
@@ -548,7 +551,7 @@ process.stdout.write(JSON.stringify({ loaded, out }));
     const at = 1 + same.length;
     assert.equal(sameId(stubOf(out[at])), PLAIN_STUB(Buffer.byteLength(exit17)), "exit 17");
     assert.equal(out[at + 1], null, "a small output reaches the model whole, with OMP's notice");
-    assert.equal(sameId(stubOf(out[at + 2])), 'check build result\ncheck build result\nCut, 6840 B. Call ctx_search({queries:["check build"], source:"s0"}) ([""] in order)', "the state is read on bash only");
+    assert.equal(sameId(stubOf(out[at + 2])), 'check build result\ncheck build result\nCut, 6840 B. Call ctx_search({queries:["check build"], source:"s0"}) ([""] for all)', "the state is read on bash only");
   });
 
   test("[M5] GP3/pi-claude-bash-status-unchanged: Pi and Claude Code keep their bash stub byte for byte, whatever OMP's state fields say (#1661)", async (t) => {

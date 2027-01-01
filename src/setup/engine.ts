@@ -22,9 +22,9 @@ import { nodeTooOld } from "../core/hooks/fallback.ts";
 import { ADAPTERS, getAdapter } from "../adapters/table.ts";
 import type { AgentId, HostConfigFormat, V1Finding } from "../core/contracts/types.ts";
 import { detectV1, opencodeBareLoadsV1 } from "../core/ops/detect-v1.ts";
-import { liveClaudeInstall } from "../core/ops/plugin-root.ts";
+import { copilotMarketRoot, liveClaudeInstall } from "../core/ops/plugin-root.ts";
 import { channelOf, compareVersions } from "../core/ops/doctor-env.ts";
-import { isNativeOpencodeEntry, opencodeMcpOwn, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
+import { checkHostConfig, isNativeOpencodeEntry, opencodeMcpOwn, OPENCODE_PACKAGE_DIR_HINT, opencodeDirPlugin, opencodeDirPlugins, opencodePluginDirs, opencodeProjectDir } from "../core/ops/doctor-config.ts";
 import { atomicWriteFile, renameWithRetry, unlinkWithRetry } from "../core/ops/atomic-file.ts";
 import { editHostConfigText, hostConfigValueAt, parseHostConfig, parseReason, type HostGate } from "../core/ops/host-config.ts";
 import { OMP_DISABLED_SERVERS_KEY, ompImportFiles, ompImportsUs } from "../core/ops/omp-import.ts";
@@ -108,6 +108,12 @@ function fileHead(file: string, max: number): Buffer {
   const fd = openSync(file, "r");
   try { return head.subarray(0, readSync(fd, head, 0, max, 0)); } finally { closeSync(fd); }
 }
+/** Up to max bytes from the end of file. */
+function fileTail(file: string, max: number): Buffer {
+  const tail = Buffer.alloc(max);
+  const fd = openSync(file, "r");
+  try { return tail.subarray(0, readSync(fd, tail, 0, max, Math.max(0, statSync(file).size - max))); } finally { closeSync(fd); }
+}
 function hasNativeMagic(head: Buffer): boolean {
   const hex = head.subarray(0, 4).toString("hex");
   return BINARY_MAGICS.some((m) => hex.startsWith(m));
@@ -134,6 +140,27 @@ function isNativeLauncher(head: Buffer): boolean {
   try { return statSync(last[1]).isFile() && hasNativeMagic(fileHead(realpathSync(last[1]), 4)); } catch { return false; }
 }
 
+/** #1675 D-1675-GEMINI-PYTHON-1: hosts whose command name a PyPI package installs too. These hosts are npm packages, so a
+ *  Python launcher with that name is another program: hostBin passes over it, and setup never runs it. */
+const PYTHON_NAMESAKE: ReadonlySet<string> = new Set(["gemini"]);
+const PYTHON = "python";
+const PIP_LONG_SHEBANG = "'''exec'"; // pip's form when the interpreter path is too long for "#!": sh runs this line
+const ZIP_END = "PK\u0005\u0006";
+const ZIPAPP_MAIN = "__main__.py";
+const ZIP_TAIL_BYTES = 1024;
+/** A "#!" line that names python, pip's long-path form of it, or pip's Windows .exe (it ends in a zip with __main__.py). */
+function isPythonLauncher(file: string): boolean {
+  const head = fileHead(file, LAUNCHER_MAX_BYTES);
+  if (hasNativeMagic(head)) {
+    const tail = fileTail(file, ZIP_TAIL_BYTES).toString("latin1");
+    return tail.includes(ZIP_END) && tail.includes(ZIPAPP_MAIN);
+  }
+  const [first = "", second = ""] = head.toString("utf8").split("\n", 2);
+  if (!first.startsWith(SHEBANG)) return false;
+  const line = second.startsWith(PIP_LONG_SHEBANG) ? second : first;
+  return line.split(" ").some((w) => path.posix.basename(w).startsWith(PYTHON));
+}
+
 /** The nearest package.json at or above dir, parsed, or undefined when there is none or it does not parse. */
 function owningPackageJson(dir: string): { name?: unknown; version?: unknown } | undefined {
   for (let d = dir; ; d = path.dirname(d)) {
@@ -152,14 +179,21 @@ function owningPackage(dir: string): string | undefined {
  *  that is the real Claude Code; every other candidate seen before it is listed in `shims` and never run.
  *  #1335: the check reads the resolved file (magic bytes, owning package.json through npm/Homebrew symlinks), but the
  *  returned file is the PATH candidate itself, so a multi-call launcher (mise: shims/claude -> ../bin/mise) still sees
- *  argv[0] "claude". */
-export function hostBin(bin: string, env: SetupContext["env"], platform: NodeJS.Platform = process.platform): { file: string | undefined; shims: string[] } {
+ *  argv[0] "claude". `foreign`: the PYTHON_NAMESAKE files passed over, set when there are some. */
+export function hostBin(bin: string, env: SetupContext["env"], platform: NodeJS.Platform = process.platform): { file: string | undefined; shims: string[]; foreign?: string[] } {
   const real = REAL_HOST[bin];
-  if (!real) return { file: which(bin, env, platform), shims: [] };
   const get = (k: string): string | undefined => envValue(env, k, "win32");
+  const inDir = (dir: string): string | undefined => which(bin, { PATH: dir, ...(get("PATHEXT") ? { PATHEXT: get("PATHEXT") } : {}) }, platform);
+  if (!real) {
+    const file = which(bin, env, platform);
+    if (file === undefined || !PYTHON_NAMESAKE.has(bin) || !isPythonLauncher(file)) return { file, shims: [] };
+    const hits = pathEntries(get("PATH") ?? "", platform).map(inDir).filter((f) => f !== undefined);
+    const at = hits.findIndex((f) => !isPythonLauncher(f));
+    return { file: hits[at], shims: [], foreign: at < 0 ? hits : hits.slice(0, at) };
+  }
   const shims: string[] = [];
   for (const dir of pathEntries(get("PATH") ?? "", platform)) {
-    const own = which(bin, { PATH: dir, ...(get("PATHEXT") ? { PATHEXT: get("PATHEXT") } : {}) }, platform);
+    const own = inDir(dir);
     for (const f of [own, ...real.extra.map((p) => path.join(dir, ...p))]) {
       if (!f || !existsSync(f) || !statSync(f).isFile()) continue;
       const file = realpathSync(f);
@@ -391,14 +425,18 @@ function wantedPluginList(list: unknown[], entry: string, nativeElsewhere: boole
   const kept = list.filter((e) => !(native && e === entry) && !isStaleOwnPlugin(e, entry));
   return native || kept.includes(entry) ? kept : [...kept, entry];
 }
+/** True when an OpenCode config names our package under "plugins" (2.x) or "plugin" (1.19). */
+function nativeListed(doc: unknown, bareV1: boolean): boolean {
+  return isObj(doc) && [OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_KEY].some((k) => {
+    const v = doc[k];
+    return Array.isArray(v) && v.some((e) => isNativeOpencodeEntry(e, k, bareV1));
+  });
+}
 /** D-OC2-NATIVE-CMD-1: `opencode plugin add context-mode` on OpenCode 2 writes the spec to a "plugins" key (1.19 writes "plugin").
  *  D-R54-OC2-BARE-NATIVE-1 (#1344): 2.2.6 writes the bare name there, and OpenCode merges every config file of its
  *  config dir (D-R49-DOCTOR-1339-2), so a native entry in opencode.jsonc counts for the opencode.json list too. */
 function nativePluginsKey(doc: unknown, file: string, bareV1: boolean): boolean {
-  const native = (d: unknown) => isObj(d) && [OPENCODE_PLUGINS_KEY, OPENCODE_PLUGIN_KEY].some((k) => {
-    const v = d[k];
-    return Array.isArray(v) && v.some((e) => isNativeOpencodeEntry(e, k, bareV1));
-  });
+  const native = (d: unknown) => nativeListed(d, bareV1);
   if (native(doc)) return true;
   // D-R54-OC-PLUGINS-DIR-1 (#1349): a plugin file of ours in <config dir>/plugins loads the hooks with no list entry.
   // A file whose package OpenCode cannot find loads nothing. Review round 2: only the config dir counts here, because
@@ -413,6 +451,18 @@ function nativePluginsKey(doc: unknown, file: string, bareV1: boolean): boolean 
 /** D-R54-OC-PLUGINS-DIR-1 (review round 2): a <project>/.opencode/plugins file of ours that OpenCode loads. */
 function projectPluginFile(h: Extract<HookInstall, { kind: "plugin-list" }>): string | undefined {
   return opencodeDirPlugin([opencodeProjectDir(h.worktree)]);
+}
+
+/** D-1672-OC-PROJECT-ENTRY-1 (#1672): the project's own opencode.json(c) that lists our native entry. OpenCode merges it, so
+ *  the plugin loads in this project; setup never edits it. A file that does not parse lists nothing. */
+function projectNativeFile(h: HookInstall): string | undefined {
+  if (h.kind !== "plugin-list") return undefined;
+  const bareV1 = opencodeBareLoadsV1(h.cache);
+  return OPENCODE_CONFIG_FILES.map((n) => path.join(h.worktree, n)).find((f) => {
+    const text = readOr(f);
+    if (text === undefined || text.trim() === "") return false;
+    try { return nativeListed(parseHostConfig("opencode", f, text, "jsonc"), bareV1); } catch { return false; }
+  });
 }
 
 /** The fix line for an agent FAIL when setup is not the fix: our global entry next to a project plugins file of ours
@@ -629,7 +679,12 @@ const HOST_BROKEN: Partial<Record<string, readonly HostBrokenEntry[]>> = {
   ],
   // #1467 D-1467-OMP-BUN-1: OMP 19.4.9 checks its Bun runtime before any command (plugin list, --version, plugin install):
   // "error: Bun runtime must be >= 1.4.4 (found v1.3.12). Please upgrade: bun upgrade", exit 1, nothing written.
-  omp: [{ text: "Bun runtime must be", prefix: "omp needs a newer Bun: run ", fix: "bun upgrade" }],
+  // #1678 D-1678-OMP-DIR-GONE-1: the omp launcher of a source checkout runs `bun --cwd=<checkout>`; with that folder gone Bun
+  // prints "ENOENT: ... Could not change directory to "<checkout>"" and exits 1 before OMP runs.
+  omp: [
+    { text: "Bun runtime must be", prefix: "omp needs a newer Bun: run ", fix: "bun upgrade" },
+    { text: "Could not change directory to", prefix: "omp starts in a folder that is gone: put it back, or run ", fix: "npm install -g @oh-my-pi/pi-coding-agent@latest" },
+  ],
   // #1475 D-1475-HOST-NO-START-1: Node stops each launcher before the host runs. @openai/codex bin/codex.js throws
   // "Missing optional dependency @openai/codex-<platform>. Reinstall Codex: <pm> install -g @openai/codex@latest" when its
   // platform package is gone; npm's gemini shim runs a @google/gemini-cli bundle/gemini.js that is gone (MODULE_NOT_FOUND).
@@ -1597,6 +1652,23 @@ function withHookTrust(checks: Check[], hooks: PluginHook[] | undefined, dryRun:
   return checks.map((c) => c.name === "hook-registered" ? { name: c.name, ok: false, detail } : c);
 }
 
+function copilotHooksOff(settings: string): string | undefined {
+  let doc: unknown;
+  try { const t = readOr(settings); doc = t === undefined ? {} : parseHostConfig("copilot-cli", settings, t, "jsonc"); } catch { doc = {}; }
+  return isObjSetup(doc) && doc.disableAllHooks === true ? `${settings} sets disableAllHooks, so copilot runs no hook; set it to false` : undefined;
+}
+
+/** D-1664-COPILOT-MARKET-DOCTOR-1 (#1664): the check rows of a Marketplace copy that Copilot loads (the enabled record in its
+ *  config.json, judged as ctx_doctor D3 judges it), or undefined. Setup entries next to it would run every hook twice. */
+function copilotMarketChecks(row: CheckRow, ctx: SetupContext): Check[] | undefined {
+  if (row.id !== "copilot-cli") return undefined;
+  const env = { ...ctx.env, HOME: ctx.home, USERPROFILE: ctx.home };
+  const copy = copilotMarketRoot(env, ctx.home);
+  if (copy === undefined || checkHostConfig(getAdapter("copilot-cli"), env, ctx.cwd ?? ctx.home).status !== "PASS") return undefined;
+  const off = row.copilotSettings === undefined ? undefined : copilotHooksOff(row.copilotSettings);
+  return [off === undefined ? { name: "hook-registered", ok: true, detail: `Copilot loads its Marketplace copy ${copy}` } : { name: "hook-enabled", ok: false, detail: off }];
+}
+
 /** D-HF-COPILOT-ENABLED-1: Copilot CLI lists our hooks (hooks.discover) with `enabled`; a hook whose key is in settings.json
  *  `disabledHooks`, or any hook under `disableAllHooks`, never runs. A host that gives no answer is a WARN. */
 async function copilotEnabledCheck(row: CheckRow, ctx: SetupContext): Promise<Check> {
@@ -1609,9 +1681,8 @@ async function copilotEnabledCheck(row: CheckRow, ctx: SetupContext): Promise<Ch
   if (!hooks.length) return { name, ok: false, detail: `copilot lists no context-mode hook from ${h.file}; ${UNTRUSTED_FIX}` };
   const bad = hooks.filter((x) => !x.enabled);
   if (!bad.length) return { name, ok: true };
-  let doc: unknown;
-  try { const t = readOr(settings); doc = t === undefined ? {} : parseHostConfig(row.id, settings, t, "jsonc"); } catch { doc = {}; }
-  if (isObjSetup(doc) && doc.disableAllHooks === true) return { name, ok: false, detail: `${settings} sets disableAllHooks, so copilot runs no hook; set it to false` };
+  const off = copilotHooksOff(settings);
+  if (off !== undefined) return { name, ok: false, detail: off };
   if (bad.every((x) => x.disableKey !== undefined)) return { name, ok: false, detail: `${bad.length} of ${hooks.length} context-mode hooks disabled in ${settings} disabledHooks, so they do not run; ${UNTRUSTED_FIX}` };
   return { name, ok: false, detail: `copilot lists ${bad.length} of ${hooks.length} context-mode hooks disabled by a policy, so they do not run` };
 }
@@ -1986,7 +2057,7 @@ async function setupRow(row: CheckRow, ctx: SetupContext, run: Run, dryRun: bool
   if (needsBin) {
     const hb = hostBin(row.cli!.bin, ctx.env);
     if (!hb.file && hb.shims.length) return { ...res, status: "FAIL", reason: `no real ${row.cli!.bin} binary on PATH; found only shim script(s): ${hb.shims.join(", ")}` };
-    if (!hb.file) return { ...res, status: "SKIPPED", reason: `${row.cli!.bin} not on PATH` };
+    if (!hb.file) return { ...res, status: "SKIPPED", reason: `${row.cli!.bin} not on PATH${hb.foreign ? `; ${hb.foreign.join(", ")} is a Python program, not Google's Gemini CLI` : ""}` };
     res.bin = hb.file;
   }
   if (!row.config && !row.cli) return { ...res, status: "SKIPPED", reason: `${row.id}: no setup path in the registry` };
@@ -2113,9 +2184,18 @@ export async function runDoctor(opts: SetupOptions): Promise<SetupResult> {
       if (piFix) { res.status = "FAIL"; res.reason = V1_REASON.piNpm; res.fix = [row.cli!.bin, ...piFix].join(" "); }
       else if (forms.length) { res.status = "FAIL"; res.reason = V1_FORM_REASON; }
       else if (res.changes.length && !onlyTrust(row, res.changes) && !hasPluginIssue(row)) {
-        const gone = qwenGone(row, ctx); // D-1467-QWEN-LINK-GONE-1: setup again would hit the same refused link
-        res.status = "FAIL"; res.reason = gone?.reason ?? notSetUpReason(row, res, ctx.env);
-        if (gone) res.fix = gone.fix;
+        const here = projectNativeFile(row.hookInstall);
+        const market = copilotMarketChecks(row, ctx);
+        if (market !== undefined) {
+          res.checks = market;
+          const bad = market.find((c) => !c.ok);
+          if (bad) { res.status = "FAIL"; res.reason = `${bad.name}: ${bad.detail}`; }
+        } else if (here !== undefined) res.checks = [{ name: "hook-registered", ok: true, warn: true, detail: `context-mode loads in this project only, from ${here}` }];
+        else {
+          const gone = qwenGone(row, ctx); // D-1467-QWEN-LINK-GONE-1: setup again would hit the same refused link
+          res.status = "FAIL"; res.reason = gone?.reason ?? notSetUpReason(row, res, ctx.env);
+          if (gone) res.fix = gone.fix;
+        }
       }
       else {
         res.checks = await verifyRow(row, ctx, list);

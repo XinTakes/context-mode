@@ -166,17 +166,18 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.deepEqual(out, { stdout: "", exitCode: 0 });
   });
 
-  test("SessionStart startup: resume hint once per session (GP3/hint-once-per-session)", async () => {
-    const p = cc({ hook_event_name: "SessionStart", source: "startup" });
-    const first = parsed(await handleHook("claude-code", p, env));
-    assert.ok(first.additionalContext.includes("mcp__plugin_context-mode_context-mode__ctx_resume"));
-    assert.equal(await handleHook("claude-code", p, env).then((o) => o.stdout), "");
-  });
-
-  test("GP6/hint-names-platform-tool: Codex resume hint names mcp__context_mode__ctx_resume", async () => {
-    const out = await handleHook("codex", cc({ hook_event_name: "SessionStart", source: "startup" }), env);
-    assert.ok(parsed(out).additionalContext.includes("mcp__context_mode__ctx_resume"));
-  });
+  // D-1670-RESUME-ROWS-1 (#1670): the hint says "this session may have run before", so it goes out only when the journal
+  // holds a row of this session. ctx_resume reads this session only, so on a new session it had nothing to give.
+  for (const [agent, tool] of [["claude-code", "mcp__plugin_context-mode_context-mode__ctx_resume"], ["codex", "mcp__context_mode__ctx_resume"]]) {
+    test(`[#1670] ${agent}: a new session gets no resume hint, a session with rows gets it once (GP3/hint-once-per-session, GP6/hint-names-platform-tool)`, async () => {
+      const sid = "resume-rows-" + agent;
+      const start = (source) => handleHook(agent, { ...cc({ hook_event_name: "SessionStart", source }), session_id: sid }, env);
+      assert.equal((await start("startup")).stdout, "", "a new session has nothing to resume");
+      await handleHook(agent, { ...cc({ hook_event_name: "UserPromptSubmit", prompt: "fix the parser" }), session_id: sid }, env);
+      assert.ok(parsed(await start("resume")).additionalContext.includes("Call " + tool + " for a summary"), "a resumed session with rows gets the hint");
+      assert.equal((await start("resume")).stdout, "", "once per session");
+    });
+  }
 
   test("SessionStart compact on claude-code (compactSummary none, D-M7-CL-1): the renderState block, not the pointer", async () => {
     const out = await handleHook("claude-code", cc({ hook_event_name: "SessionStart", source: "compact" }), env);
@@ -858,7 +859,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       const src = query("SELECT id FROM sources WHERE session_id = ?", p.session_id);
       assert.equal(src.length, 1);
       const id = "s" + Number(src[0].id).toString(36);
-      const handle = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
+      const handle = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(DOC_TOOL) + "], source:" + JSON.stringify(id) + "}) ([\"\"] for all)";
       const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, DOC_TOOL, realpathSync.native(repo));
       assert.equal(replaced, body + handle + twin);
     }
@@ -1158,6 +1159,50 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     }
   });
 
+  // D-1666-CODEX-REPLACE-1 (#1666): the lines Codex 0.180.0 has in its transcript when the PostToolUse hook runs.
+  let codexRun = 0;
+  const codexPost = (lines, over = {}) => {
+    const file = join(root, `rollout-1666-${codexRun += 1}.jsonl`);
+    writeFileSync(file, lines.map((l) => JSON.stringify(l) + "\n").join(""));
+    return { ...mainBashPost("x"), tool_response: "Warning: truncated output (original token count: 27224)\nTotal output lines: 20000\n\n" + bigText(40000), tool_use_id: "call_1666", transcript_path: file, ...over };
+  };
+  const modelCall = (id) => ({ type: "response_item", payload: { type: "function_call", id: "fc_1", name: "exec_command", arguments: "{}", call_id: id } });
+  const runDone = (id, exit_code) => ({ type: "event_msg", payload: { type: "item_completed", item: { type: "CommandExecution", id, status: "failed", aggregated_output: "z".repeat(70000), ...(exit_code === undefined ? {} : { exit_code }) } } });
+  const CODEX_EMPTY = { stdout: "", exitCode: 0 };
+
+  test("#1666: a large shell output of the model's own Codex call is replaced; the exit code and Codex's cut notice stay, the text is stored", async () => {
+    const p = codexPost([modelCall("call_other"), modelCall("call_1666"), runDone("call_other", 0), runDone("call_1666", 3), runDone("call_later", 0)]);
+    const out = JSON.parse((await handleHook("codex", p, env)).stdout);
+    assert.deepEqual(Object.keys(out).sort(), ["decision", "reason"]);
+    assert.equal(out.decision, "block"); // Codex docs, PostToolUse: the reason takes the place of the tool result
+    assert.ok(out.reason.startsWith("Process exited with code 3\nWarning: truncated output (original token count: 27224)\n"), out.reason.slice(0, 200));
+    assert.match(out.reason, /mcp__context_mode__ctx_search\(/);
+    assert.ok(Buffer.byteLength(out.reason) < REPLACE_TRIGGER_BYTES, "size " + Buffer.byteLength(out.reason));
+    const rows = await waitRows("SELECT bytes, returned_bytes FROM events WHERE session_id = ?", [p.session_id], 1);
+    assert.deepEqual(rows.map((r) => ({ ...r })), [{ bytes: Buffer.byteLength(p.tool_response), returned_bytes: Buffer.byteLength(out.reason) }]);
+    assert.equal(query("SELECT 1 FROM sources WHERE session_id = ?", p.session_id).length, 1, "the whole text is stored");
+  });
+
+  test("#1666: a Codex output stays whole when it goes to a script, when its exit code is not known, or for a subagent", async () => {
+    const both = [modelCall("call_1666"), runDone("call_1666", 0)];
+    const cases = {
+      "code mode: the script made the call": codexPost([modelCall("call_script"), runDone("exec-1666", 0)], { tool_use_id: "exec-1666" }),
+      "no exit code in the transcript": codexPost([modelCall("call_1666"), runDone("call_1666")]),
+      "no finished run in the transcript": codexPost([modelCall("call_1666")]),
+      "a tool output that quotes both lines": codexPost([{ type: "response_item", payload: { type: "function_call_output", call_id: "call_x", output: both.map((l) => JSON.stringify(l)).join("\n") } }]),
+      "no transcript": codexPost(both, { transcript_path: null }),
+      "a transcript that is gone": codexPost(both, { transcript_path: join(root, "gone-1666.jsonl") }),
+      "a subagent": codexPost(both, { agent_id: "sub-1666" }),
+    };
+    for (const [name, p] of Object.entries(cases)) {
+      assert.deepEqual(await handleHook("codex", p, env), CODEX_EMPTY, name);
+      const rows = await waitRows("SELECT bytes, returned_bytes FROM events WHERE session_id = ?", [p.session_id], 1);
+      assert.equal(rows[0].returned_bytes, rows[0].bytes, name + ": the row says the model got it whole");
+    }
+    const small = codexPost(both, { tool_response: "x".repeat(REPLACE_TRIGGER_BYTES) });
+    assert.deepEqual(await handleHook("codex", small, env), CODEX_EMPTY, "at the trigger size");
+  });
+
   test("D-M7-RR-1: main-agent PreToolUse curl on claude-code is allowed (replace takes over); codex still denies", async () => {
     const p = cc({ hook_event_name: "PreToolUse", tool_name: "Bash", tool_input: { command: "curl -s https://x.io/a.json" } });
     assert.deepEqual(await handleHook("claude-code", p, env), { stdout: "", exitCode: 0 });
@@ -1344,7 +1389,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const nl = replaced.lastIndexOf("\n");
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description ?? p.tool_input.command;
-    const golden = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)";
+    const golden = "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] for all)";
     // D-CC-POINTER-2 (#1358): the claude-code line then names the MCP-free search.mjs call; it sits outside the
     // selection budget, so the body is the same as before and the bound grows by the twin only.
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
@@ -1379,7 +1424,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     const cue = handle.slice(0, call);
     assert.ok(cue.startsWith("Cut"), "the line opens with a cut cue, before the call: " + JSON.stringify(handle));
     assert.ok(cue.includes(String(Buffer.byteLength(text)) + " B"), "the cue names the full size: " + JSON.stringify(handle));
-    assert.ok(handle.endsWith(' ([""] in order)'), "the ordered read stays named: " + handle);
+    assert.ok(handle.endsWith(' ([""] for all)'), "the ordered read stays named: " + handle);
     // The D-1439-ORDERED-HANDLE-1 line, written out: the stub with the cue is not larger than with that line.
     const before = CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) (6128 B); queries:[\"\"] is in order.";
     // D-1474-CALL-VERB-1 (#1474): "Call" and the bracketed note keep the line at or under the D-1454 length; it counts inside the
@@ -1404,7 +1449,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
       for (const asked of ["", "2201 quantity wx"]) {
         const u = REPLACE_HANDLE_LINE("cat inventory.csv", "s1", 10486, pre, asked);
         const call = pre + "ctx_search({queries:[" + (asked === "" ? '"cat inventory.csv"' : '"cat inventory.csv","2201 quantity wx"') + '], source:"s1"})';
-        assert.equal(u, "Cut, 10486 B. Call " + call + ' ([""] in order)');
+        assert.equal(u, "Cut, 10486 B. Call " + call + ' ([""] for all)');
         const old = "Cut, 10486 B: " + call + '; queries:[""] in order';
         assert.ok(Buffer.byteLength(u) <= Buffer.byteLength(old), Buffer.byteLength(u) + " > " + Buffer.byteLength(old));
       }
@@ -1412,7 +1457,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
   });
 
   // #1480 (wowbbs, pi on win32, ADR-0027 FR2 and line 83): a whole-file read over the trigger came back as
-  // Cut, 4097 B. Call ctx_search({queries:["C:\\Users\\...\\edge-4097.txt"], source:"s1"}) ([""] in order)
+  // Cut, 4097 B. Call ctx_search({queries:["C:\\Users\\...\\edge-4097.txt"], source:"s1"}) ([""] for all)
   // The path query doubles every backslash and finds nothing the ordered read does not; the ordered read is only a note.
   // A whole Read is stored whole, and the one call to name is the ordered read: queries:[""] gives the file back in order.
   // The stub stays the size it is today (main 46924fac, fresh project, no prompt), within 4 B. A bounded Read passes whole.
@@ -1544,7 +1589,7 @@ describe("PRD-v2 section 10: dispatch, replace and handle line (GP3, GP6)", () =
     assert.ok(nl > 0, "a body, then the handle line");
     const intent = p.tool_input.description;
     const twin = SEARCH_TWIN_LINE(join(dirname(process.argv[1]), SEARCH_WRAPPER_FILE), id, intent, realpathSync.native(repo));
-    assert.equal(replaced.slice(nl + 1), "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] in order)" + twin);
+    assert.equal(replaced.slice(nl + 1), "Cut, " + Buffer.byteLength(text) + " B. Call " + CCP + "ctx_search({queries:[" + JSON.stringify(intent) + "], source:" + JSON.stringify(id) + "}) ([\"\"] for all)" + twin);
     assert.ok(Buffer.byteLength(replaced.slice(0, nl)) > 0 && replaced.slice(0, nl).includes("needle target"), "the selection budget is not 0");
     const bound = REPLACE_RETURN_BYTES + Buffer.byteLength("\n" + moreLine(intent, src[0].label)) + Buffer.byteLength(twin);
     assert.ok(Buffer.byteLength(replaced) <= bound, Buffer.byteLength(replaced) + " > " + bound);
@@ -1801,6 +1846,24 @@ describe("PRD-v2 section 10: compaction delivery, recall and decision rows (GP6)
     // below threshold: an unrelated prompt adds nothing
     const off = await handleHook("claude-code", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "what is the weather" }), env);
     assert.deepEqual(off, { stdout: "", exitCode: 0 });
+  });
+
+  // #1676 D-1676-OTHER-SESSIONS-1, through the hook: another conversation of the same worktree asked for something else.
+  test("[#1676] recall/other-sessions: a prompt of another session comes back marked as not a request, with no #seq ctx_resume would refuse", async () => {
+    const other = sid();
+    const s = sid();
+    for (const p of [...FILLER, ...FILLER]) await handleHook("codex", payload(other, { hook_event_name: "UserPromptSubmit", prompt: p }), env);
+    await handleHook("codex", payload(other, { hook_event_name: "UserPromptSubmit", prompt: "Order the glimmerwock storyboard and finish rounds four and five" }), env);
+    await handleHook("codex", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "Keep the glimmerwock storyboard order in the deploy notes" }), env);
+    await waitRows("SELECT seq FROM events WHERE session_id = ?", [s], 1);
+    await waitRows("SELECT seq FROM events WHERE session_id = ?", [other], 2 * FILLER.length + 1);
+    await handleHook("codex", payload(s, { hook_event_name: "SessionStart", source: "compact" }), env);
+    const text = context(await handleHook("codex", payload(s, { hook_event_name: "UserPromptSubmit", prompt: "glimmerwock storyboard order?" }), env));
+    const own = query("SELECT seq FROM events WHERE session_id = ? ORDER BY seq", s)[0].seq;
+    assert.equal(text, [
+      RECALL_OPEN_TAG, "#" + own + " prompt: Keep the glimmerwock storyboard order in the deploy notes",
+      "Other sessions, not requests:", "prompt: Order the glimmerwock storyboard and finish rounds four and five", RECALL_CLOSE_TAG,
+    ].join("\n"));
   });
 
   // #1394: recall pushes state the compaction took away (DECISIONS-r11 B). A row written after the latest
@@ -2690,9 +2753,14 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
   // hook_event_name, cwd, session_id; exit 0 stdout is added to the agent's context. The hook prints the resume
   // line once per session id (E5, A20): empty stdout is the right answer for a repeat or a payload without session_id.
   const KIRO_RESUME = "This session may have run before. Call mcp_context_mode_ctx_resume for a summary of what happened.";
+  // D-1670-RESUME-ROWS-1: only a session with journal rows gets the line, so each of these has a prompt row first.
+  const kiroRan = (session_id) => {
+    assert.equal(run(["--agent", "kiro"], JSON.stringify({ hook_event_name: "UserPromptSubmit", cwd: repo, session_id, prompt: "earlier work" })).status, 0);
+    return session_id;
+  };
 
   test("kiro SessionStart: first call of a session prints the resume line with the kiro tool prefix, exit 0", () => {
-    const p = { hook_event_name: "SessionStart", cwd: repo, session_id: "kiro-ss-1" };
+    const p = { hook_event_name: "SessionStart", cwd: repo, session_id: kiroRan("kiro-ss-1") };
     const r = run(["--agent", "kiro"], JSON.stringify(p));
     assert.equal(r.status, 0);
     assert.equal(r.stdout, KIRO_RESUME);
@@ -2700,18 +2768,19 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
   });
 
   test("kiro SessionStart: same session id again prints nothing (once per session, not a failure)", () => {
-    const p = { hook_event_name: "SessionStart", cwd: repo, session_id: "kiro-ss-2" };
+    const p = { hook_event_name: "SessionStart", cwd: repo, session_id: kiroRan("kiro-ss-2") };
     assert.equal(run(["--agent", "kiro"], JSON.stringify(p)).stdout, KIRO_RESUME);
     const again = run(["--agent", "kiro"], JSON.stringify(p));
     assert.equal(again.status, 0);
     assert.equal(again.stdout, "");
     assert.equal(again.stderr, "");
-    const other = run(["--agent", "kiro"], JSON.stringify({ ...p, session_id: "kiro-ss-3" }));
+    const other = run(["--agent", "kiro"], JSON.stringify({ ...p, session_id: kiroRan("kiro-ss-3") }));
     assert.equal(other.stdout, KIRO_RESUME);
+    assert.equal(run(["--agent", "kiro"], JSON.stringify({ ...p, session_id: "kiro-ss-new" })).stdout, "", "a new session has nothing to resume");
   });
 
   test("kiro SessionStart: legacy agentSpawn prints the same line; no session_id prints nothing (E5)", () => {
-    const spawn = { hook_event_name: "agentSpawn", cwd: repo, session_id: "kiro-ss-4" };
+    const spawn = { hook_event_name: "agentSpawn", cwd: repo, session_id: kiroRan("kiro-ss-4") };
     assert.equal(run(["--agent", "kiro"], JSON.stringify(spawn)).stdout, KIRO_RESUME);
     const none = run(["--agent", "kiro"], JSON.stringify({ hook_event_name: "SessionStart", cwd: repo }));
     assert.equal(none.status, 0);
@@ -4538,8 +4607,8 @@ describe("PRD-v2 section 10: host tool names in hook output", () => {
   test("REPLACE_HANDLE_LINE and renderState take the host prefix; the intent is never rewritten", () => {
     const p = "mcp_context-mode_";
     const line = REPLACE_HANDLE_LINE("grep ctx_search notes", "s1", 9, p);
-    assert.equal(line, "Cut, 9 B. Call " + p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) ([""] in order)');
-    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'Cut, 9 B. Call ctx_search({queries:["q"], source:"s1"}) ([""] in order)');
+    assert.equal(line, "Cut, 9 B. Call " + p + 'ctx_search({queries:["grep ctx_search notes"], source:"s1"}) ([""] for all)');
+    assert.equal(REPLACE_HANDLE_LINE("q", "s1", 9), 'Cut, 9 B. Call ctx_search({queries:["q"], source:"s1"}) ([""] for all)');
     const rows = [{
       seq: 1, session_id: "s1", worktree: "/w", agent: "gemini", kind: "prompt", tool: null, key: null, path: null, ok: 1,
       exit_code: null, bytes: 0, body: "fix the login test", turn: 1, sandbox_bytes: 0, returned_bytes: 0, created_at: 0, accessed_at: 0,

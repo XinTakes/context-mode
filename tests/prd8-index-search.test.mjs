@@ -1478,6 +1478,39 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
         }
       });
 
+      // #1677: Turkish has two letters, dotless ı/I and dotted i/İ. The store folds I to i and keeps ı, so one word had two
+      // or three index terms by its case, and a query found only the spelling it was typed in.
+      test("[#1677] D-1677-DOTLESS-I-1: a word with ı finds its lower-case, title-case and capital spellings; English queries match the same terms", async () => {
+        const { db, root, project } = await freshDb("1677".repeat(4));
+        try {
+          const put = (text) => ftsInsert(db, src({ sessionId: "s1", worktree: project.worktree }), [{ ord: 0, text, bytes: Buffer.byteLength(text) }]);
+          const find = (q) => ftsQuery(db, q, "session", project, "s1", 10, 0).map((h) => h.sourceId).sort((a, b) => a - b);
+          const door = put("KAPI AÇIK");
+          const heat = [put("ısıtma devresi"), put("Isıtma devresi"), put("ISITMA DEVRESİ")];
+          const temp = [put("sıcaklık sensörü arızalı"), put("SICAKLIK SENSÖRÜ ARIZALI")];
+          const index = [put("CREATE INDEX on users"), put("the index is stale")];
+          assert.deepEqual(find("kapı"), [door]);
+          for (const q of ["ısıtma", "Isıtma", "ISITMA"]) assert.deepEqual(find(q), heat, q);
+          for (const q of ["sıcaklık", "Sıcaklık", "SICAKLIK", "caklık"]) assert.deepEqual(find(q), temp, q);
+          for (const q of ["INDEX", "Index", "index"]) assert.deepEqual(find(q), index, q);
+          // Every word present, each in another case, is still a full match.
+          const both = ftsQuery(db, "sıcaklık arızalı", "session", project, "s1", 10, 0);
+          assert.deepEqual(both.map((h) => h.full), [true, true]);
+          assert.deepEqual(ftsQuery(db, "sıcaklık -", "session", project, "s1", 10, 0).map((h) => h.full), [true, true], "a word with no token is skipped");
+          assert.deepEqual(rankTexts(["KAPI AÇIK", "pencere"], "kapı açık").map((s) => s > 0), [true, false]);
+          assert.deepEqual(rankTexts(["KAPI AÇIK", "pencere"], "kapı", "any").map((s) => s > 0), [true, false]);
+        } finally {
+          closeDb(db);
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("[#1677] D-1677-DOTLESS-I-1: the snippet window is the block with the word, in either case", () => {
+        const filler = Array.from({ length: 60 }, (_, i) => "dolgu satiri " + i + " burada").join("\n\n");
+        assert.ok(highlight(filler + "\n\nKAPI kilidi bozuk\n\n" + filler, "kapı", 200).includes("KAPI kilidi"));
+        assert.ok(highlight(filler + "\n\nkapı kilidi bozuk\n\n" + filler, "KAPI", 200).includes("kapı kilidi"));
+      });
+
       // #1596 D-1596-TOKEN-CUT-1: a single line over MAX_CHUNK_BYTES was cut at a code point, so a token across the cut
       // was whole in no chunk and its full spelling had no hit. The cut stays (the ordered read rebuilds the text from the
       // chunk sizes); the chunk before it carries the whole token in its title, which both FTS tables index.
@@ -2809,6 +2842,78 @@ describe("PRD-v2 section 8: stage 1 (concurrent)", { concurrency: CONC }, () => 
           assert.equal(got, ORDERED_TEXT, "the pages put together are the stored text, byte for byte");
           for (const n of sizes.slice(0, -1)) assert.ok(n >= C.OUTPUT_CAP - 1024, "every page but the last is full: " + sizes.join(", "));
           assert.ok(calls <= Math.ceil(S / (C.OUTPUT_CAP - 1024)), calls + " calls for " + S + " B: " + sizes.join(", "));
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      // #1651: the chunks are spans of the text with "\n" line ends, and the blank lines between them are in no chunk. The
+      // ordered read put one blank line back for every gap, so runs of blank lines, CR and a BOM were gone while its head
+      // line said the source was complete.
+      const LAYOUTS = {
+        gaps: Array.from({ length: 600 }, (_, i) => "line " + i).join("\n\n\n") + "\n",
+        crlf: Array.from({ length: 600 }, (_, i) => "row " + i + "\r\n").join(""),
+        mixed: "HTTP/1.1 200 OK\r\nServer: x\r\n\r\n\n\nbody one\nbody two\r\n\n\n\n\nend\n\n\n",
+        lead: "\ufeff\n\n\nfirst\n\nsecond",
+        long: "a".repeat(9000) + "\n\n\n\n" + Array.from({ length: 2000 }, (_, i) => "long " + i).join("\n") + "\n\n\nlast",
+        python: "def a():\n    return 1\n\n\ndef b():\n    return 2\n\n\nclass C:\n\n    x = 1\n",
+      };
+      const readWhole = async (source, root) => {
+        let got = "";
+        let args = { queries: [""], source };
+        for (let calls = 0; calls < 20; calls++) {
+          const r = await ctxSearch.handler(args, ctxFor(root));
+          assert.equal(r.isError, false, r.text);
+          got += pageText(r.text);
+          const at = r.text.lastIndexOf("\nMore: ");
+          if (at < 0) return { got, head: r.text.slice(0, r.text.indexOf("\n")) };
+          args = callArgs(r.text.slice(at + 1));
+        }
+        throw new Error("no last page");
+      };
+
+      test("[#1651] D-1651-LAYOUT-1: the in-order read gives back blank lines, CR and a BOM; its byte count is the text's", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1651-"));
+        try {
+          for (const [source, content] of Object.entries(LAYOUTS)) {
+            await ctxIndex.handler({ content, source }, ctxFor(root));
+            const { got, head } = await readWhole(source, root);
+            assert.ok(got === content, source + ": " + JSON.stringify(got.slice(0, 80)) + " is not " + JSON.stringify(content.slice(0, 80)));
+            const n = Buffer.byteLength(content);
+            assert.ok(head.endsWith("-" + n + " of " + n + ":"), head);
+          }
+          // A text the chunks already give back stores nothing more, and a last line end stays out as before.
+          const db = await openDb(ctxFor(root).project);
+          try {
+            const rows = () => Number(db.raw.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'layout:%'").get().n);
+            assert.equal(rows(), Object.keys(LAYOUTS).length);
+            await ctxIndex.handler({ content: "one\n\ntwo\nthree\n", source: "plain" }, ctxFor(root));
+            assert.equal(rows(), Object.keys(LAYOUTS).length);
+            assert.equal((await readWhole("plain", root)).got, "one\n\ntwo\nthree");
+          } finally {
+            closeDb(db);
+          }
+        } finally {
+          rmSync(root, { recursive: true, force: true });
+        }
+      });
+
+      test("[#1651] D-1651-LAYOUT-1: a file whose blank lines alone changed is stored again; a purge leaves no layout row", async () => {
+        const root = mkdtempSync(join(tmpdir(), "cm-1651b-"));
+        try {
+          writeFileSync(join(root, "a.py"), "x = 1\n\ny = 2\n");
+          await ctxIndex.handler({ path: "a.py" }, ctxFor(root));
+          writeFileSync(join(root, "a.py"), "x = 1\n\n\n\ny = 2\n");
+          await ctxIndex.handler({ path: "a.py" }, ctxFor(root));
+          assert.equal((await readWhole("a.py", root)).got, "x = 1\n\n\n\ny = 2\n");
+          assert.ok((await ctxIndex.handler({ path: "a.py" }, ctxFor(root))).text.includes("Unchanged since"));
+          await ctxPurge.handler({ project: true }, ctxFor(root));
+          const db = await openDb(ctxFor(root).project);
+          try {
+            assert.equal(Number(db.raw.prepare("SELECT COUNT(*) AS n FROM meta WHERE key LIKE 'layout:%'").get().n), 0);
+          } finally {
+            closeDb(db);
+          }
         } finally {
           rmSync(root, { recursive: true, force: true });
         }

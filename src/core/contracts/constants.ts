@@ -17,6 +17,11 @@ export const OUTPUT_CAP = 16384; // Q2, ADR-0008, ADR-0016: one cap for replies,
 // D-EXEC-PREVIEW-1: a ctx_execute reply for output that does not fit OUTPUT_CAP is a preview of at most this many bytes;
 // the whole output is indexed and the reply ends with the ctx_search call that reaches the rest.
 export const EXEC_PREVIEW_BYTES = 4096;
+// #1650 D-1650-STDERR-OK-1: stderr at exit 0 up to this many bytes comes back in the reply: no longer than the line that would name it.
+export const STDERR_INLINE_MAX_BYTES = 48;
+export const LAYOUT_META_PREFIX = "layout:"; // D-1651-LAYOUT-1: + sources.id
+export const STDERR_LABEL_SUFFIX = " (stderr)"; // the label of a stored stderr
+export const STDERR_PREFIX = "stderr: "; // in front of stderr text in a reply
 export const STATE_BUDGET = 2048; // ADR-0009 §4
 export const RESUME_CAP = 2048; // ADR-0009, GP6
 export const REPORT_CAP = 4096; // ADR-0014
@@ -59,15 +64,17 @@ export const REPLACE_CHUNK_BYTES = 48; // D-M7-SV-3: was 256; two whole chunks f
 // its byte length: the stub size stays the same, byte for byte.
 // D-1474-CALL-VERB-1 (#1474, ADR-0027 FR2 and line 83): small models (pi, local) act on a plain order. "Cut, N B." is
 // its own sentence, "Call" comes right before the call, and the ordered read is a note in brackets after it,
-// ([""] in order): the same call with queries:[""]. The line ends on the call, not on a fragment, and it is 2 B
+// now ([""] for all): the same call with queries:[""]. The line ends on the call, not on a fragment, and it is 2 B
 // shorter than the D-1454-CUT-CUE-1 line: the stub size stays the same or gets smaller.
+// D-1667-ALL-NOTE-1 (#1667): the note is ([""] for all): "in order" said how, not what, and read like a broken text. The
+// ctx_search description says that [""] reads the source whole, in order. 1 B shorter.
 // D-1553-LONG-INTENT-1 (#1553): an intent over ECHO_MAX_BYTES is not echoed (D-NO-LOSSY-CUT-2, as the search.mjs twin):
 // the call is the ordered read, queries:[""] (with the asked words when there are some). The more line the selection is
 // budgeted against names such an intent as "...", so an echoed intent took the whole budget and left no output line.
 export function REPLACE_HANDLE_LINE(intent: string, handle: string, bytes: number, prefix = "", asked = ""): string {
   const named = Buffer.byteLength(intent, "utf8") > ECHO_MAX_BYTES ? [] : [intent];
   const queries = asked === "" ? named : [...named, asked];
-  return "Cut, " + bytes + " B. " + searchCall(queries, handle, prefix) + (queries.length === 0 ? " (in order)" : " ([\"\"] in order)");
+  return "Cut, " + bytes + " B. " + searchCall(queries, handle, prefix) + (queries.length === 0 ? " (in order)" : " ([\"\"] for all)");
 }
 function searchCall(queries: readonly string[], handle: string, prefix: string): string {
   return "Call " + prefix + "ctx_search({queries:[" + (queries.length === 0 ? [""] : queries).map((q) => JSON.stringify(q)).join(",") + "], source:" + JSON.stringify(handle) + "})";
@@ -564,6 +571,7 @@ export const RECALL_RANK_START_MS = HOOK_TIMEOUT_MS - 2 * RECALL_RANK_MARGIN_MS;
 export const RECALL_SEEN_META_PREFIX = "recall_seen:"; // meta key + session id: JSON seq list already injected
 export const RECALL_OPEN_TAG = "<context_mode_recall>";
 export const RECALL_CLOSE_TAG = "</context_mode_recall>";
+export const RECALL_OTHERS_LINE = "Other sessions, not requests:"; // D-1676-OTHER-SESSIONS-1: over the rows of other sessions of the worktree
 export const RECALL_KEY = "recall"; // (B) onceKey of the recall hint (the seen list, not a marker, stops repeats)
 // §4.3 step 3 text; {prefix} is row.toolNamePrefix so it names the platform tool (GP6/hint-names-platform-tool, D-M3-H2-2).
 export const RESUME_HINT = "This session may have run before. Call {prefix}ctx_resume for a summary of what happened.";
@@ -796,6 +804,16 @@ export const D8_INTEGRITY_FIX = "doctor will heal context.db on the next run";
 export const D8_HEALED_LOSSLESS_DETAIL = "healed (lossless)";
 export function D8_HEALED_RECREATE_DETAIL(ts: string): string { return `healed by recreate — old data kept at context.db.${ts}.bak`; }
 export const INTEGRITY_OK = "ok"; // PRAGMA integrity_check single-row pass value
+// D-1672-INTEGRITY-CHILD-1 (#1672, ops/integrity.ts): a store over this size is checked by a process of its own.
+export const INTEGRITY_INLINE_MAX_BYTES = 128 * 1024 * 1024; // about 1.5 s of integrity_check in this process
+export const INTEGRITY_WAIT_MS = 2_000; // what one ctx_doctor call waits for that process
+export const INTEGRITY_POLL_MS = 50;
+export const INTEGRITY_FRESH_MS = 600_000; // a result counts this long, so the next call reads it
+export const INTEGRITY_RUN_MAX_MS = 3_600_000; // past this a pid in the file is another process's
+export const INTEGRITY_FILE_NAME = "integrity.json"; // <projectDir>/integrity.json
+export function D8_INTEGRITY_RUNNING_DETAIL(bytes: number): string {
+  return `integrity_check of ${Math.round(bytes / 1e6)} MB runs in the background; call ctx_doctor again for its result`;
+}
 export const HEAL_BACKUP_SUFFIX = ".bak"; // <file>.<ts>.bak
 // D-ORPHAN-WAL-1: context.db missing, its -wal/-shm left. D8 names each file and its size; the heal moves them whole
 // into <projectDir>/orphan-<UTC stamp>/ and starts a new context.db. Nothing is deleted or cut (D-NO-TRUNCATE-1).
