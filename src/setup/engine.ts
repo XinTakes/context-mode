@@ -310,14 +310,16 @@ function planHookFile(row: CheckRow, hf: HookFile): FileEdit | undefined {
       }
       const list = isObj(group) ? group.hooks : undefined;
       if (!Array.isArray(list)) continue;
+      let dropped = 0;
       for (let h = list.length - 1; h >= 0; h--) {
         const cmd = isObj(list[h]) ? (list[h] as Json).command : undefined;
         if (typeof cmd !== "string" || !cmd.includes(V1_HOOK_MARK)) continue;
         const at = `hooks.${event}[${g}].hooks[${h}].command`;
         if (hf.mode === "rewrite") { (list[h] as Json).command = want; changes.push({ file: hf.file, path: at, before: cmd, after: want }); }
-        else { list.splice(h, 1); changes.push({ file: hf.file, path: at, before: cmd, after: null }); }
+        else { list.splice(h, 1); dropped++; changes.push({ file: hf.file, path: at, before: cmd, after: null }); }
       }
-      if (list.length === 0) groups.splice(g, 1);
+      // #1679 D-1679-EMPTY-GROUP-1: only a group this pass emptied goes; one that was empty before is not setup's.
+      if (dropped > 0 && list.length === 0) groups.splice(g, 1);
     }
   }
   if (!changes.length) return undefined;
@@ -2304,15 +2306,25 @@ export function runRemove(opts: { home: string; env?: SetupContext["env"] }): { 
   const held = takeLock(root, "remove", "context-mode setup --remove --yes again");
   if (held) return { exitCode: 1, restored: 0, kept, error: held };
   let restored = 0;
+  const pending: string[] = [];
   try {
     const runs = readdirSync(base).map((r) => path.join(base, r)).filter((d) => existsSync(path.join(d, MANIFEST)))
       .sort().reverse();
     for (const dir of runs) {
       const m = JSON.parse(readFileSync(path.join(dir, MANIFEST), "utf8")) as Manifest;
-      undo(dir, m.entries, env, kept);
-      restored += m.entries.length;
+      // #1679 D-1679-REMOVE-LEFT-1: a host undo that did not finish (D-1476-PI-UNDO-1) keeps its entry, and only it, in
+      // the run's manifest, so the next --remove runs it again; the result names it and exits 1.
+      const left = undo(dir, m.entries, env, kept);
+      const open = m.entries.filter((e) => e.undo !== undefined && left.includes([e.undo.bin, ...e.undo.args].join(" ")));
+      restored += m.entries.length - open.length;
+      if (open.length > 0) {
+        atomicWrite(path.join(dir, MANIFEST), JSON.stringify({ ...m, entries: open }, null, 2));
+        pending.push(...left);
+        continue;
+      }
       renameWithRetry(path.join(dir, MANIFEST), path.join(dir, MANIFEST_DONE));
     }
   } finally { dropLock(root, "remove"); }
+  if (pending.length > 0) return { exitCode: 1, restored, kept, error: `to finish --remove, run: ${pending.join("; ")}` };
   return { exitCode: 0, restored, kept };
 }

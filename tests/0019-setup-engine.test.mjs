@@ -169,6 +169,21 @@ rl.on("line", (l) => {
     assert.doesNotThrow(() => assertWritable(reg.find((r) => r.id === "codex"), path.join("/h", ".codex", "config.toml")));
   });
 
+  // #1679 finding 7 (D-1679-EMPTY-GROUP-1): the v1 entry pass deleted every hook group with an empty inner list, also one
+  // the user or another tool left empty before setup, where setup removed nothing. ADR-0019: setup touches only its own keys.
+  test("[#1679] setup: a hook group that was empty before setup stays; only a group setup emptied goes", async (t) => {
+    const s = sandbox(t);
+    put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
+    const doc = JSON.parse(CODEX_HOOKS_V1);
+    doc.hooks.Stop.push({ matcher: "user-kept", hooks: [] });
+    const codexHooks = put(path.join(s.home, ".codex", "hooks.json"), JSON.stringify(doc, null, 2) + "\n");
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["codex"], runId: "r1679g" });
+    assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+    const hooks = JSON.parse(readFileSync(codexHooks, "utf8"));
+    assert.deepEqual(hooks.hooks.Stop.find((g) => g.matcher === "user-kept"), { matcher: "user-kept", hooks: [] }, JSON.stringify(hooks.hooks.Stop));
+    assert.equal(hooks.hooks.Stop[0].hooks[0].command, "my-own-hook");
+  });
+
   test("setup: replaces v1 entries, keeps user keys, verifies, backs up, releases the lock", async (t) => {
     const s = sandbox(t);
     const codexToml = put(path.join(s.home, ".codex", "config.toml"), CODEX_V1);
@@ -1307,6 +1322,29 @@ exit 0`);
     if (readFileSync(file, "utf8").includes(PI_REL_1476(s))) {
       assert.ok((a.reason ?? "").includes(`pi remove ${s.pkgDir}`) && (a.reason ?? "").includes(file), JSON.stringify(a, null, 2));
     }
+  });
+
+  // #1679 finding 2 (D-1679-REMOVE-LEFT-1): `setup --remove` ran the host undo (`pi remove <pkg>`), dropped the commands
+  // that failed, marked the run removed and answered exit 0 ("Restored 1 file(s)."). Pi kept context-mode, and a second
+  // --remove had nothing left to retry. Setup's own rollback already names them (D-1476-PI-UNDO-1).
+  test("[#1679] setup --remove: a host undo that fails is named, exit 1, and the next --remove runs it again; a good one then ends the run", SKIP_SH_1413, async (t) => {
+    const s = sandbox(t);
+    const log = path.join(s.root, "pi.log");
+    const listed = `if grep -q pkg "${PI_SETTINGS_1476(s)}" 2>/dev/null; then echo "User packages:"; echo "  ${s.pkgDir} (context-mode)"; fi`;
+    const file = fakePi1476(s, log, { list: listed, remove: `echo "remove: registry timeout" >&2; exit 1` });
+    const res = await runSetup({ home: s.home, pkgDir: s.pkgDir, env: s.env, agents: ["pi"], runId: "r1679" });
+    assert.equal(res.agents[0].status, "PASS", JSON.stringify(res.agents[0], null, 2));
+    const runDir = path.join(s.home, ".context-mode", BACKUP_DIR, "r1679");
+    const first = runRemove({ home: s.home, env: s.env });
+    assert.equal(first.exitCode, 1, JSON.stringify(first));
+    assert.ok((first.error ?? "").includes(`pi remove ${s.pkgDir}`), JSON.stringify(first));
+    assert.ok(existsSync(path.join(runDir, "manifest.json")), "the run stays open for the command left");
+    fakePi1476(s, log, { list: listed });
+    const second = runRemove({ home: s.home, env: s.env });
+    assert.equal(second.exitCode, 0, JSON.stringify(second));
+    assert.equal(readFileSync(log, "utf8").split("\n").filter((l) => l.startsWith("remove ")).length, 2, readFileSync(log, "utf8"));
+    assert.ok(!readFileSync(file, "utf8").includes(PI_REL_1476(s)), "pi no longer lists context-mode");
+    assert.ok(existsSync(path.join(runDir, "manifest.removed.json")) && !existsSync(path.join(runDir, "manifest.json")));
   });
 
   // r129 (main CI 48844881728 and 47904482484, windows-latest, qwen 0.29.6 / 0.29.9): "qwen extensions list did not answer
